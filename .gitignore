@@ -26,6 +26,7 @@ super_teacher_out/
 # Local runtime state & logs
 tray_live.log
 user_freq.json
+settings.json
 _selftest_ok.json
 *.log
 

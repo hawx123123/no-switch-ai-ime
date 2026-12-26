@@ -39,6 +39,7 @@ jobs:
             --hidden-import common.cased_wp `
             --hidden-import common.user_dict `
             --hidden-import common.user_freq `
+            --hidden-import common.settings_store `
             --hidden-import infer.engine_v3 `
             infer/tray_converter_v6.py
 

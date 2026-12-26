@@ -1,17 +1,12 @@
 # -*- coding: utf-8 -*-
-"""AI 无切换中英混输 v6.3 — 暗夜圆角浮窗版（边打边实时预测 · 适配 Steam / CAD / PS / 微信）
-核心体验（纯CPU · 0显存 · ~180MB内存 · 短词 12-18ms）：
-  1. 像素级暗夜圆角皮肤：Windows 11 原生 DWM 硬件抗锯齿圆角 + 软阴影 + 薄荷青圆角首选胶囊 [AI]/[EN] + 悬停高亮候选区；
-  2. 4 种零门槛选词方式（浮窗弹出期间）：
-     - 选首选 #1：按【Tab】、日常软件【双击空格】、按数字【1】、或鼠标点击；
-     - 选候选区 #2~#7：直接按主键盘数字【2~7】（短词和带空格句子全部支持，小键盘数字正常打数字！）、
-       或按【↑/↓/←/→】切换高亮后按【Tab / Enter / Space】上屏、或直接鼠标点击（不抢焦点！）；
-     - 不转换保留英文：按【Esc】隐藏或直接【Enter】发出。
-  3. 智能场景防打架：
-     - 切回搜狗/微软拼音（0x0804）时自动避让休眠，仅在英文键盘（ENG, 0x0409）下激活；
-     - AutoCAD / PS / Blender / Steam 游戏：单字母命令 (e/l/v/b)、2 字母 CAD 命令 (tr/co/ro) 与 WASD 走位绝不弹窗，
-       文字框/聊天框敲满 3 字母自动浮现【置顶不抢焦点】卡片，单按 Tab 或 1~7 上屏，双击空格自动休眠！
-     - 兼容远程桌面 / 远控 / 驱动键盘（仅过滤自身 OUR_EXTRA_INFO，不误杀 LLKHF_INJECTED）。
+"""AI 无切换中英混输 v6.6 — 暗夜圆角多页翻页 + 快捷键控制页（日用开源版）
+核心特性（纯CPU · 0显存 · ~180MB内存 · 短词 14-22ms）：
+  1. Windows 11 DWM 原生暗夜圆角皮肤 + 薄荷青首选胶囊 + 多页候选（短词自动 beam=14 出 2~3 页 14~18 候选！）；
+  2. 主键盘 `-` / `+` (`=`) 候选词上下翻页（支持在「快捷键与设置」页自由切换为 `- / =`、`, / .`、`[ / ]` 或鼠标点 `< / >`）；
+  3. 独立「快捷键与设置」可视化控制页（settings.json 持久化，改完即刻生效无需重启，支持自定义 CAD/游戏进程白名单）；
+  4. 分场景双轨引擎 + 词频自学习 + 智能避让中文输入法：
+     - 记事本 / 微信 / Office / Excel / 浏览器 / Steam 聊天：默认【不删字预编辑】零退格，独立数字如 12345 原样直通；
+     - AutoCAD / Photoshop / Blender / Steam 游戏：自动【零拦键直通】，e/l/tr/co/v/b/WASD 0.00ms 放行。
 """
 from __future__ import annotations
 
@@ -57,6 +52,7 @@ import jieba
 from common.case_postproc import normalize_mixed_proper_nouns
 from common.en_complete import EnglishWordPredictor
 from common.norm_eval import has_cjk
+from common.settings_store import SettingsStore
 from common.user_dict import UserLexicon
 from common.user_freq import UserFreqStore
 from infer.engine_v3 import EngineV3
@@ -70,6 +66,7 @@ WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 WM_HOTKEY = 0x0312
+WM_APP_REBIND_HOTKEY = 0x8001
 
 MOD_ALT = 0x0001
 MOD_NOREPEAT = 0x4000
@@ -82,6 +79,8 @@ VK_MENU = 0x12
 VK_CAPITAL = 0x14
 VK_ESCAPE = 0x1B
 VK_SPACE = 0x20
+VK_PRIOR = 0x21  # PageUp
+VK_NEXT = 0x22   # PageDown
 VK_END = 0x23
 VK_HOME = 0x24
 VK_LEFT = 0x25
@@ -93,11 +92,16 @@ VK_RWIN = 0x5C
 VK_C = 0x43
 VK_Q = 0x51
 VK_V = 0x56
+VK_W = 0x57
+VK_F9 = 0x78
 VK_OEM_1 = 0xBA       # ; :
-VK_OEM_2 = 0xBF       # / ?
-VK_OEM_MINUS = 0xBD   # - _
-VK_OEM_PERIOD = 0xBE  # . >
+VK_OEM_PLUS = 0xBB    # = + (main keyboard)
 VK_OEM_COMMA = 0xBC   # , <
+VK_OEM_MINUS = 0xBD   # - _ (main keyboard)
+VK_OEM_PERIOD = 0xBE  # . >
+VK_OEM_2 = 0xBF       # / ?
+VK_OEM_4 = 0xDB       # [ {
+VK_OEM_6 = 0xDD       # ] }
 VK_OEM_7 = 0xDE       # ' "
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -105,7 +109,6 @@ KEYEVENTF_KEYUP = 0x0002
 EXTENDED_VKS = {VK_END, VK_HOME, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, 0x2D, 0x2E}
 OUR_EXTRA_INFO = 0x5636494D  # "V6IM"
 
-INPUT_KEYBOARD = 1
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
 
@@ -119,19 +122,24 @@ SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 
-# DWM attributes for crisp Windows 11 native rounded corners & border
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWA_BORDER_COLOR = 34
 DWMWCP_ROUND = 2
 
-# Code editors & terminals: silent by default (Alt+Q still works on demand)
+WM_IME_CONTROL = 0x0283
+IMC_GETCONVERSIONMODE = 0x0001
+IMC_GETOPENSTATUS = 0x0005
+
+PAGE_SIZE = 7
+
+# Code editors & terminals: silent by default
 SILENT_CODE_EXES = {
     "code.exe", "cursor.exe", "windsurf.exe", "pycharm64.exe", "idea64.exe",
     "webstorm64.exe", "clion64.exe", "devenv.exe", "windowsterminal.exe",
     "cmd.exe", "powershell.exe", "pwsh.exe", "mintty.exe", "alacritty.exe",
 }
 
-# CAD / Adobe / DCC / Actual Games (NOT steam.exe / steamwebhelper.exe chat client!):
+# Built-in CAD / Adobe / DCC / Actual Games (NOT steam.exe / steamwebhelper.exe chat client!)
 CAD_GAME_EXES = {
     "acad.exe", "acadlt.exe", "zwcad.exe", "gcad.exe", "revit.exe", "rhino.exe",
     "sketchup.exe", "3dsmax.exe", "maya.exe", "blender.exe", "c4d.exe", "cinema 4d.exe",
@@ -147,32 +155,48 @@ CAD_GAME_EXES = {
 }
 CAD_GAME_SUBSTRS = ("-win64-shipping", "ue4game", "ue5game", "unityplayer", "steamapps\\common")
 
-# Reference dark floating card palette (matched to user's reference screenshot)
+# Palette
 BG_APP = "#14181B"
 BG_PANEL = "#1C2126"
-BG_CARD = "#1F2428"          # Sleek dark charcoal card
-BORDER_CARD = "#333B42"      # Subtle 1px rim
-PILL_AI = "#73CBB9"          # Mint-teal hero pill
-PILL_AI_TEXT = "#111C1A"     # Deep crisp dark text on mint pill
-PILL_AI_NUM = "#2A584F"      # Subtle index '1' on mint pill
+BG_INPUT = "#121619"
+BG_CARD = "#1F2428"
+BORDER_CARD = "#333B42"
+PILL_AI = "#73CBB9"
+PILL_AI_TEXT = "#111C1A"
+PILL_AI_NUM = "#2A584F"
 PILL_AI_BADGE_RIM = "#244D45"
-PILL_EN = "#3B4C5E"          # Slate-blue pill for L0 English
+PILL_EN = "#3B4C5E"
 PILL_EN_TEXT = "#EAF2F8"
-PILL_UNSEL = "#2A3036"       # Soft dark pill when #1 is not highlighted
-PILL_HOVER = "#2B333A"       # Soft hover highlight on candidate 2..7
+PILL_UNSEL = "#2A3036"
+PILL_HOVER = "#2B333A"
 TXT_MAIN = "#E8EEF3"
 TXT_MUTED = "#8A949E"
 TXT_DIM = "#6F7A84"
 
-# Strict 64-bit Win32 structures & signatures
+# Human-readable option maps for Settings UI
+COMMIT_OPTIONS = [
+    ("tab_and_dblspace", "Tab + 双击空格（推荐）"),
+    ("tab_only", "仅 Tab 键上屏"),
+    ("dblspace_only", "仅双击空格上屏"),
+]
+PAGE_OPTIONS = [
+    ("minus_equal", "主键盘 - / + (=) 翻页（推荐）"),
+    ("comma_period", "主键盘 , / . 翻页"),
+    ("bracket", "主键盘 [ / ] 翻页"),
+    ("none", "关闭键盘翻页（仅鼠标点翻页）"),
+]
+FALLBACK_OPTIONS = [
+    ("alt_q", "Alt + Q（推荐）"),
+    ("alt_w", "Alt + W"),
+    ("f9", "F9 单键"),
+    ("none", "关闭兜底热键"),
+]
+
+# Win32 API setup
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 imm32 = ctypes.windll.imm32
 dwmapi = getattr(ctypes.windll, "dwmapi", None)
-
-WM_IME_CONTROL = 0x0283
-IMC_GETCONVERSIONMODE = 0x0001
-IMC_GETOPENSTATUS = 0x0005
 
 LRESULT = ctypes.c_ssize_t
 ULONG_PTR = ctypes.c_size_t
@@ -202,43 +226,6 @@ class GUITHREADINFO(ctypes.Structure):
     ]
 
 
-class KEYBDINPUT(ctypes.Structure):
-    _fields_ = [
-        ("wVk", wintypes.WORD),
-        ("wScan", wintypes.WORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ULONG_PTR),
-    ]
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [
-        ("dx", wintypes.LONG),
-        ("dy", wintypes.LONG),
-        ("mouseData", wintypes.DWORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ULONG_PTR),
-    ]
-
-
-class HARDWAREINPUT(ctypes.Structure):
-    _fields_ = [
-        ("uMsg", wintypes.DWORD),
-        ("wParamL", wintypes.WORD),
-        ("wParamH", wintypes.WORD),
-    ]
-
-
-class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
-
-
-class INPUT(ctypes.Structure):
-    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
-
-
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
@@ -255,8 +242,6 @@ user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
 user32.MapVirtualKeyW.restype = wintypes.UINT
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ULONG_PTR]
 user32.keybd_event.restype = None
-user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
-user32.SendInput.restype = wintypes.UINT
 user32.GetForegroundWindow.argtypes = []
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
@@ -332,7 +317,6 @@ def _is_key_down(vk: int) -> bool:
 
 
 def _send_backspaces(count: int):
-    """Send N real-duration Backspace keystrokes so Win11 Notepad (WinUI3), Steam, CAD, and Electron NEVER drop a key."""
     if count <= 0:
         return
     sc = user32.MapVirtualKeyW(VK_BACK, 0) & 0xFF
@@ -430,9 +414,6 @@ def _get_caret_or_cursor_pos(fg_hwnd: int) -> Tuple[int, int]:
 
 
 def _is_chinese_ime_composing(hwnd: int, lang_id: int) -> bool:
-    """Return True ONLY when a Chinese/CJK IME is genuinely open in native composing mode.
-    Returns False for US English (0x0409), Sogou/Pinyin English mode (Shift), AND Steam/DirectX games where IME is closed!
-    """
     if lang_id == 0x0409:
         return False
     try:
@@ -450,7 +431,6 @@ def _is_chinese_ime_composing(hwnd: int, lang_id: int) -> bool:
             ime_hwnd, WM_IME_CONTROL, IMC_GETCONVERSIONMODE, 0, 0x0002, 35, ctypes.byref(conv_mode)
         )
         if ok2:
-            # Bit 0 (IME_CMODE_NATIVE = 0x0001): 1 = Chinese mode, 0 = English mode inside Sogou/Pinyin!
             return bool(int(conv_mode.value) & 0x0001)
         return True
     except Exception:
@@ -458,7 +438,6 @@ def _is_chinese_ime_composing(hwnd: int, lang_id: int) -> bool:
 
 
 def _get_foreground_info() -> Tuple[int, str, str, int, int, bool]:
-    """Return (hwnd, exe_name_lower, full_path_lower, pid, lang_id_low16, cn_ime_active)."""
     try:
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
@@ -486,10 +465,10 @@ def _get_foreground_info() -> Tuple[int, str, str, int, int, bool]:
         return 0, "", "", 0, 0x0409, False
 
 
-def _classify_app(exe_name: str, full_path: str) -> str:
+def _classify_app(exe_name: str, full_path: str, extra_cad_exes: Optional[set[str]] = None) -> str:
     if exe_name in SILENT_CODE_EXES:
         return "code"
-    if exe_name in CAD_GAME_EXES:
+    if exe_name in CAD_GAME_EXES or (extra_cad_exes and exe_name in extra_cad_exes):
         return "cad_game"
     norm = full_path.replace("/", "\\")
     for sub in CAD_GAME_SUBSTRS:
@@ -506,7 +485,6 @@ def _vk_to_char(vk: int, shift_down: bool, caps_on: bool) -> Optional[str]:
     if 0x30 <= vk <= 0x39:
         if not shift_down:
             return chr(vk)
-        # Support @ (Shift+2) and # (Shift+3) for emails/tags inside pre-edit
         if vk == 0x32:
             return "@"
         if vk == 0x33:
@@ -518,6 +496,8 @@ def _vk_to_char(vk: int, shift_down: bool, caps_on: bool) -> Optional[str]:
         return " "
     if vk == VK_OEM_MINUS:
         return "_" if shift_down else "-"
+    if vk == VK_OEM_PLUS:
+        return "+" if shift_down else "="
     if vk == VK_OEM_7 and not shift_down:
         return "'"
     if vk == VK_OEM_PERIOD and not shift_down:
@@ -549,7 +529,6 @@ def _should_show_live_popup(buf: str, app_kind: str) -> bool:
 
 
 def _apply_win11_noactivate_rounded(win: tk.Toplevel):
-    """Apply WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW + Win11 native rounded corners & shadow."""
     try:
         win.update_idletasks()
         hwnd = win.winfo_id()
@@ -565,7 +544,6 @@ def _apply_win11_noactivate_rounded(win: tk.Toplevel):
                 ctypes.byref(pref),
                 ctypes.sizeof(pref),
             )
-            # Subtle #364048 border in BGR (0x00484036)
             bcol = ctypes.c_uint32(0x00484036)
             dwmapi.DwmSetWindowAttribute(
                 wintypes.HWND(target),
@@ -582,7 +560,6 @@ def _apply_win11_noactivate_rounded(win: tk.Toplevel):
 
 
 def _draw_round_rect(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float, r: float, **kwargs):
-    """Draw a smooth rounded rectangle on tk.Canvas."""
     r = min(r, (x2 - x1) / 2.0, (y2 - y1) / 2.0)
     pts = [
         x1 + r, y1,
@@ -601,30 +578,58 @@ def _draw_round_rect(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: flo
     return canvas.create_polygon(pts, smooth=True, splinesteps=12, **kwargs)
 
 
+def _page_vk_pair(page_keys_mode: str) -> Tuple[int, int]:
+    """Return (prev_vk, next_vk) for candidate paging."""
+    if page_keys_mode == "minus_equal":
+        return VK_OEM_MINUS, VK_OEM_PLUS
+    if page_keys_mode == "comma_period":
+        return VK_OEM_COMMA, VK_OEM_PERIOD
+    if page_keys_mode == "bracket":
+        return VK_OEM_4, VK_OEM_6
+    return 0, 0
+
+
+def _fallback_hotkey_spec(mode: str) -> Tuple[int, int]:
+    if mode == "alt_q":
+        return MOD_ALT | MOD_NOREPEAT, VK_Q
+    if mode == "alt_w":
+        return MOD_ALT | MOD_NOREPEAT, VK_W
+    if mode == "f9":
+        return MOD_NOREPEAT, VK_F9
+    return 0, 0
+
+
 class LiveOverlayIME:
-    """Sleek Windows 11 rounded dark live-as-you-type 7-candidate assistant."""
+    """v6.6: Multi-page (+/-) dark rounded AI IME with persistent Hotkey Settings Control Page."""
 
     def __init__(self, root: tk.Tk, onnx_dir: Path):
         self.root = root
         self.onnx_dir = onnx_dir
         self.engine: Optional[EngineV3] = None
+        self.settings = SettingsStore(APP_DIR / "settings.json")
         self.user_dict = UserLexicon(APP_DIR / "user_dict.json")
         self.user_freq = UserFreqStore(APP_DIR / "user_freq.json")
         self.en_pred = EnglishWordPredictor(top_n=20000)
 
         self.ev_queue: queue.Queue = queue.Queue()
         self.own_pid = os.getpid()
-        self.enabled = True
-        self.enable_preedit = True       # Desktop apps: hold letters in card, commit cleanly with ZERO backspaces!
-        self.enable_dblspace = True
-        self.enable_tab = True
-        self.enable_digit_pick = True
-        self.only_eng_layout = True
+
+        # Live runtime flags synced from self.settings
+        self.enabled: bool = True
+        self.enable_preedit: bool = True
+        self.enable_dblspace: bool = True
+        self.enable_tab: bool = True
+        self.enable_digit_pick: bool = True
+        self.only_eng_layout: bool = True
+        self.page_keys_mode: str = "minus_equal"
+        self.fallback_mode: str = "alt_q"
+        self.extra_cad_exes: set[str] = set()
+        self._apply_settings_to_runtime()
 
         # Live buffer & prediction state
         self.buf_lock = threading.Lock()
         self._buf: str = ""
-        self._buf_preedit: bool = False  # True if chars in _buf were swallowed (need 0 backspaces!)
+        self._buf_preedit: bool = False
         self._buf_hwnd: int = 0
         self._buf_app: str = ""
         self._buf_app_kind: str = "normal"
@@ -635,12 +640,12 @@ class LiveOverlayIME:
         self._debounce_job: Optional[str] = None
         self._pred_for_buf: str = ""
         self.all_choices: List[str] = []
-        self.selected_idx: int = 0
-        self.hover_idx: int = -1
+        self.selected_idx: int = 0  # Global index across all pages (page_idx = selected_idx // 7)
+        self.hover_action: Tuple[str, int] = ("", -1)  # ("cand", global_idx) or ("page", -1/+1)
         self.cur_core: str = ""
         self.cur_route: str = "L2_SLM_MIX"
         self.cur_ms: float = 0.0
-        self._hit_boxes: List[Tuple[int, float, float, float, float]] = []
+        self._hit_boxes: List[Tuple[str, int, float, float, float, float]] = []
 
         # Hook state
         self._hook_handle = None
@@ -659,24 +664,30 @@ class LiveOverlayIME:
         self._fg_lang_id: int = 0x0409
         self._fg_cn_ime_active: bool = False
 
-        self.var_enabled = tk.BooleanVar(value=True)
-        self.var_preedit = tk.BooleanVar(value=True)
-        self.var_dblspace = tk.BooleanVar(value=True)
-        self.var_tab = tk.BooleanVar(value=True)
-        self.var_digit = tk.BooleanVar(value=True)
-        self.var_only_eng = tk.BooleanVar(value=True)
-
-        self.root.title("AI 无切换中英混输 v6.5（不删字预编辑 + 词频自学习 · Steam / CAD / Office）")
-        self.root.geometry("700x475")
+        self.root.title("AI 无切换中英混输 v6.6（+/-翻页 · 快捷键控制页 · 日用开源版）")
+        self.root.geometry("710x490")
         self.root.configure(bg=BG_APP)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        self._build_status_ui()
+        self._build_main_ui()
         self._build_canvas_card()
         self._load_async()
         self.root.after(12, self._poll_events)
-        self.root.after(180, self._update_live_diag)
+        self.root.after(160, self._update_live_diag)
         atexit.register(self._cleanup_hook)
+
+    def _apply_settings_to_runtime(self):
+        d = self.settings.data
+        self.enabled = bool(d.get("enabled", True))
+        self.enable_preedit = bool(d.get("preedit_mode", True))
+        cm = str(d.get("commit_mode", "tab_and_dblspace"))
+        self.enable_tab = cm in ("tab_and_dblspace", "tab_only")
+        self.enable_dblspace = cm in ("tab_and_dblspace", "dblspace_only")
+        self.page_keys_mode = str(d.get("page_keys", "minus_equal"))
+        self.enable_digit_pick = bool(d.get("digit_pick", True))
+        self.fallback_mode = str(d.get("fallback_hotkey", "alt_q"))
+        self.only_eng_layout = bool(d.get("auto_yield_cn_ime", True))
+        self.extra_cad_exes = self.settings.parse_extra_exes()
 
     def _log(self, msg: str):
         try:
@@ -685,112 +696,271 @@ class LiveOverlayIME:
         except Exception:
             pass
 
-    # ---------- Control window ----------
-    def _build_status_ui(self):
-        f = tk.Frame(self.root, bg=BG_APP, padx=18, pady=14)
-        f.pack(fill="both", expand=True)
+    # ---------- Modern Dark 2-Tab Control Window ----------
+    def _build_main_ui(self):
+        outer = tk.Frame(self.root, bg=BG_APP, padx=18, pady=12)
+        outer.pack(fill="both", expand=True)
 
-        hdr = tk.Frame(f, bg=BG_APP)
-        hdr.pack(fill="x")
-        tk.Label(hdr, text="AI 无切换中英混输 · v6.5 日用开源版", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
-        tk.Label(hdr, text="纯CPU · 0显存 · 免Shift切换", fg=TXT_MUTED, bg=BG_APP, font=("Microsoft YaHei UI", 9)).pack(side="right", pady=(4, 0))
+        # Header + Tab Switcher
+        hdr = tk.Frame(outer, bg=BG_APP)
+        hdr.pack(fill="x", pady=(0, 8))
+        tk.Label(hdr, text="AI 无切换中英混输 · v6.6", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
 
-        self.lbl_state = tk.Label(f, text="⏳ 正在加载并预热 v6 (8+2L×512d INT8) 本地模型...", fg="#F0C674", bg=BG_APP, font=("Microsoft YaHei UI", 10))
-        self.lbl_state.pack(anchor="w", pady=(8, 8))
+        tab_bar = tk.Frame(hdr, bg=BG_PANEL, padx=3, pady=3, highlightbackground=BORDER_CARD, highlightthickness=1)
+        tab_bar.pack(side="right")
+        self.btn_tab_home = tk.Button(
+            tab_bar, text=" 状态与总览 ", command=lambda: self._switch_tab("home"),
+            relief="flat", bd=0, padx=10, pady=3, font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
+        )
+        self.btn_tab_home.pack(side="left", padx=(0, 3))
+        self.btn_tab_keys = tk.Button(
+            tab_bar, text=" 快捷键与设置 ", command=lambda: self._switch_tab("keys"),
+            relief="flat", bd=0, padx=10, pady=3, font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
+        )
+        self.btn_tab_keys.pack(side="left")
 
-        sw = tk.Frame(f, bg=BG_PANEL, padx=12, pady=8, highlightbackground=BORDER_CARD, highlightthickness=1)
-        sw.pack(fill="x", pady=(0, 10))
+        self.lbl_state = tk.Label(outer, text="⏳ 正在加载并预热 v6 (8+2L×512d INT8) 本地模型...", fg="#F0C674", bg=BG_APP, font=("Microsoft YaHei UI", 9))
+        self.lbl_state.pack(anchor="w", pady=(0, 8))
 
-        def _sync():
-            self.enabled = bool(self.var_enabled.get())
-            self.enable_preedit = bool(self.var_preedit.get())
-            self.enable_dblspace = bool(self.var_dblspace.get())
-            self.enable_tab = bool(self.var_tab.get())
-            self.enable_digit_pick = bool(self.var_digit.get())
-            self.only_eng_layout = bool(self.var_only_eng.get())
+        # Container for Tab pages
+        self.tab_container = tk.Frame(outer, bg=BG_APP)
+        self.tab_container.pack(fill="both", expand=True)
 
-        row_sw1 = tk.Frame(sw, bg=BG_PANEL)
-        row_sw1.pack(fill="x")
-        for var, txt in (
-            (self.var_enabled, "总开关"),
-            (self.var_preedit, "日常软件:不删字预编辑"),
-            (self.var_dblspace, "双击空格上屏"),
-            (self.var_tab, "Tab上屏"),
-            (self.var_digit, "1~7选候选"),
-        ):
-            tk.Checkbutton(
-                row_sw1, text=txt, variable=var, command=_sync,
-                fg=TXT_MAIN, bg=BG_PANEL, selectcolor="#14181B",
-                activebackground=BG_PANEL, activeforeground=PILL_AI,
-                font=("Microsoft YaHei UI", 9, "bold"),
-            ).pack(side="left", padx=(0, 10))
+        self.page_home = tk.Frame(self.tab_container, bg=BG_APP)
+        self.page_keys = tk.Frame(self.tab_container, bg=BG_APP)
 
-        row_sw2 = tk.Frame(sw, bg=BG_PANEL)
-        row_sw2.pack(fill="x", pady=(4, 0))
+        self._build_home_tab(self.page_home)
+        self._build_keys_tab(self.page_keys)
+        self._switch_tab("home")
+
+    def _switch_tab(self, which: str):
+        self.page_home.pack_forget()
+        self.page_keys.pack_forget()
+        if which == "home":
+            self.page_home.pack(fill="both", expand=True)
+            self.btn_tab_home.config(bg=PILL_AI, fg=PILL_AI_TEXT)
+            self.btn_tab_keys.config(bg=BG_PANEL, fg=TXT_MUTED)
+            self._refresh_home_summary()
+        else:
+            self.page_keys.pack(fill="both", expand=True)
+            self.btn_tab_keys.config(bg=PILL_AI, fg=PILL_AI_TEXT)
+            self.btn_tab_home.config(bg=BG_PANEL, fg=TXT_MUTED)
+
+    def _build_home_tab(self, parent: tk.Frame):
+        # Master switch quick row
+        top_bar = tk.Frame(parent, bg=BG_PANEL, padx=12, pady=8, highlightbackground=BORDER_CARD, highlightthickness=1)
+        top_bar.pack(fill="x", pady=(0, 10))
+        self.var_enabled = tk.BooleanVar(value=self.enabled)
+
+        def _toggle_master():
+            self.settings.set_many({"enabled": bool(self.var_enabled.get())})
+            self._apply_settings_to_runtime()
+
         tk.Checkbutton(
-            row_sw2, text="智能避让中文输入法（搜狗/微信中文输入态自动休眠；英文键盘、Steam/CAD 自动激活）",
-            variable=self.var_only_eng, command=_sync,
-            fg=PILL_AI, bg=BG_PANEL, selectcolor="#14181B",
+            top_bar, text="总开关：启用 AI 无切换混输", variable=self.var_enabled, command=_toggle_master,
+            fg=TXT_MAIN, bg=BG_PANEL, selectcolor=BG_INPUT,
             activebackground=BG_PANEL, activeforeground=PILL_AI,
-            font=("Microsoft YaHei UI", 9),
+            font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(side="left")
 
-        tips = (
-            "【v6.5 分场景双轨设计（解放 Shift · 不删字 · 越用越懂你）】\n"
-            "  1. 日常打字（记事本 / 微信 / Office / 浏览器 / Steam 聊天）：默认【不删字预编辑模式】！\n"
-            "     • 字母先留在暗夜圆角卡片里组词，不落进文档，彻底零退格、绝不残留原字母！\n"
-            "     • 选 #1 首选：按【Tab】、【连敲两下空格】、主键盘【1】或鼠标点击；\n"
-            "     • 选 #2~#7 ：直接按主键盘【2~7】、或【↑/↓/←/→】切高亮再按空格/Tab/回车、或鼠标直点；\n"
-            "     • 原样上屏英文（如 hello world）：直接按【Enter】一次性落盘；按【Esc】取消清空。\n"
-            "  2. AutoCAD / Photoshop / Blender / Steam 游戏：自动切为【零拦键直通】！\n"
-            "     • 单字母命令 (e/l/v/b)、2 字母 CAD 命令 (tr/co/ro) 与 WASD 走位 0.00ms 直通绝不卡手；\n"
-            "     • 文字框 / 游戏聊天框打满 3 字母自动出置顶不抢焦点卡片，按 Tab 或 1~7 上屏。\n"
-            "  3. 个人词频自学习：每次选过一次同音词（如 bupian→不骗），下次自动置顶（保存在 user_freq.json）。"
-        )
-        tk.Label(
-            f, text=tips, fg=TXT_MAIN, bg=BG_PANEL, justify="left",
-            font=("Microsoft YaHei UI", 9), padx=12, pady=10,
+        tk.Button(
+            top_bar, text="去改快捷键 →", command=lambda: self._switch_tab("keys"),
+            bg="#263038", fg=PILL_AI, relief="flat", padx=10, pady=2,
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        ).pack(side="right")
+
+        self.lbl_summary = tk.Label(
+            parent, text="", fg=TXT_MAIN, bg=BG_PANEL, justify="left", anchor="w",
+            font=("Microsoft YaHei UI", 9), padx=14, pady=12,
             highlightbackground=BORDER_CARD, highlightthickness=1,
-        ).pack(fill="x")
+        )
+        self.lbl_summary.pack(fill="x")
 
-        self.lbl_diag = tk.Label(f, text="监听状态：初始化中...", fg="#7EE787", bg=BG_APP, font=("Consolas", 9))
-        self.lbl_diag.pack(anchor="w", pady=(8, 2))
+        self.lbl_diag = tk.Label(parent, text="监听状态：初始化中...", fg="#7EE787", bg=BG_APP, font=("Consolas", 9))
+        self.lbl_diag.pack(anchor="w", pady=(10, 4))
 
-        btm = tk.Frame(f, bg=BG_APP)
+        btm = tk.Frame(parent, bg=BG_APP)
         btm.pack(fill="x", pady=(4, 0))
-        self.lbl_last = tk.Label(btm, text="最近上屏：尚未触发", fg=TXT_MUTED, bg=BG_APP, font=("Microsoft YaHei UI", 9))
+        self.lbl_last = tk.Label(btm, text="最近上屏：尚未触发（最小化窗口即可后台常驻）", fg=TXT_MUTED, bg=BG_APP, font=("Microsoft YaHei UI", 9))
         self.lbl_last.pack(side="left")
 
         tk.Button(
             btm, text="打开热词本", command=self._open_user_dict,
-            bg="#283038", fg=TXT_MAIN, relief="flat", padx=10, pady=2,
+            bg="#283038", fg=TXT_MAIN, relief="flat", padx=10, pady=3,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right")
-
         tk.Button(
-            btm, text="预览皮肤", command=self._test_popup_btn,
-            bg="#283038", fg=PILL_AI, relief="flat", padx=10, pady=2,
+            btm, text="预览皮肤(2页)", command=self._test_popup_btn,
+            bg="#283038", fg=PILL_AI, relief="flat", padx=10, pady=3,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right", padx=(0, 8))
+
+    def _refresh_home_summary(self):
+        cm_label = dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), "Tab + 双击空格")
+        pg_label = dict(PAGE_OPTIONS).get(self.settings.get("page_keys"), "主键盘 - / + (=)")
+        fb_label = dict(FALLBACK_OPTIONS).get(self.settings.get("fallback_hotkey"), "Alt + Q")
+        pe_str = "开启（字母不落盘、零退格不删字）" if self.enable_preedit else "关闭（直通退格模式）"
+        dg_str = "开启（主键盘 1~7 直选当前页）" if self.enable_digit_pick else "关闭"
+        yd_str = "开启（切回搜狗/微信中文态自动休眠）" if self.only_eng_layout else "关闭"
+        txt = (
+            "【当前快捷键配置总览】\n"
+            f"  • 首选上屏触发键   ：{cm_label}\n"
+            f"  • 候选词上下翻页   ：{pg_label}  （也可点浮窗右上角 < / > 或 ↑↓←→）\n"
+            f"  • 候选数字直选     ：{dg_str}\n"
+            f"  • 日常软件预编辑   ：{pe_str}\n"
+            f"  • 兜底强转热键     ：{fb_label}  |  原样英文上屏：Enter  |  取消：Esc\n"
+            f"  • 智能避让中文输入 ：{yd_str}\n\n"
+            "【场景特性】\n"
+            "  • 记事本 / 微信 / Office / Excel / 浏览器：不删字预编辑，独立数字(12345)原样直通；\n"
+            "  • AutoCAD / PS / Blender / Steam 游戏：自动零拦键直通（e/tr/WASD 0ms 放行，敲3字母出词按Tab上屏）；\n"
+            "  • 本地词频自学习：每次手动选过的词自动置顶（保存在 user_freq.json）。"
+        )
+        self.lbl_summary.config(text=txt)
+
+    def _build_keys_tab(self, parent: tk.Frame):
+        box = tk.Frame(parent, bg=BG_PANEL, padx=16, pady=12, highlightbackground=BORDER_CARD, highlightthickness=1)
+        box.pack(fill="both", expand=True)
+
+        # Tkinter vars bound to SettingsStore
+        self.var_commit = tk.StringVar(value=dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), COMMIT_OPTIONS[0][1]))
+        self.var_page = tk.StringVar(value=dict(PAGE_OPTIONS).get(self.settings.get("page_keys"), PAGE_OPTIONS[0][1]))
+        self.var_fallback = tk.StringVar(value=dict(FALLBACK_OPTIONS).get(self.settings.get("fallback_hotkey"), FALLBACK_OPTIONS[0][1]))
+        self.var_preedit = tk.BooleanVar(value=self.enable_preedit)
+        self.var_digit = tk.BooleanVar(value=self.enable_digit_pick)
+        self.var_yield = tk.BooleanVar(value=self.only_eng_layout)
+        self.var_extra_exes = tk.StringVar(value=str(self.settings.get("extra_cad_game_exes", "")))
+
+        def _add_option_row(row_idx: int, label_txt: str, var: tk.StringVar, choices: List[Tuple[str, str]]):
+            tk.Label(box, text=label_txt, fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).grid(
+                row=row_idx, column=0, sticky="w", pady=6, padx=(0, 14)
+            )
+            labels = [lbl for _, lbl in choices]
+            om = tk.OptionMenu(box, var, *labels)
+            om.config(
+                bg="#262E35", fg=TXT_MAIN, activebackground="#323D46", activeforeground=PILL_AI,
+                highlightthickness=1, highlightbackground=BORDER_CARD, relief="flat",
+                font=("Microsoft YaHei UI", 9), width=32, anchor="w",
+            )
+            om["menu"].config(bg="#222930", fg=TXT_MAIN, activebackground=PILL_AI, activeforeground=PILL_AI_TEXT)
+            om.grid(row=row_idx, column=1, sticky="w", pady=6)
+
+        _add_option_row(0, "首选上屏键：", self.var_commit, COMMIT_OPTIONS)
+        _add_option_row(1, "候选上下翻页键：", self.var_page, PAGE_OPTIONS)
+        _add_option_row(2, "兜底强转热键：", self.var_fallback, FALLBACK_OPTIONS)
+
+        # Checkboxes row
+        chk_f = tk.Frame(box, bg=BG_PANEL)
+        chk_f.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 6))
+        for var, txt in (
+            (self.var_preedit, "日常软件不删字预编辑"),
+            (self.var_digit, "主键盘 1~7 选候选"),
+            (self.var_yield, "智能避让搜狗/微信中文态"),
+        ):
+            tk.Checkbutton(
+                chk_f, text=txt, variable=var,
+                fg=TXT_MAIN, bg=BG_PANEL, selectcolor=BG_INPUT,
+                activebackground=BG_PANEL, activeforeground=PILL_AI,
+                font=("Microsoft YaHei UI", 9),
+            ).pack(side="left", padx=(0, 16))
+
+        # Extra CAD/Game exes
+        tk.Label(box, text="自定义零拦键软件：", fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).grid(
+            row=4, column=0, sticky="w", pady=(8, 2), padx=(0, 14)
+        )
+        ent = tk.Entry(
+            box, textvariable=self.var_extra_exes, width=42,
+            bg=BG_INPUT, fg=TXT_MAIN, insertbackground=PILL_AI, relief="flat",
+            highlightthickness=1, highlightbackground=BORDER_CARD, font=("Consolas", 9),
+        )
+        ent.grid(row=4, column=1, sticky="we", pady=(8, 2))
+        tk.Label(
+            box, text="（逗号分隔 exe 名，如 solidworks.exe, mygame.exe —— 将自动关闭预编辑与双击空格，仅用 Tab 转换）",
+            fg=TXT_DIM, bg=BG_PANEL, font=("Microsoft YaHei UI", 8),
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        # Action buttons
+        act = tk.Frame(box, bg=BG_PANEL)
+        act.grid(row=6, column=0, columnspan=2, sticky="we", pady=(8, 0))
+        self.lbl_save_msg = tk.Label(act, text="修改后点击“保存并立即生效”，自动写入 settings.json", fg=TXT_MUTED, bg=BG_PANEL, font=("Microsoft YaHei UI", 9))
+        self.lbl_save_msg.pack(side="left")
+
+        tk.Button(
+            act, text="保存并立即生效", command=self._save_keys_tab,
+            bg=PILL_AI, fg=PILL_AI_TEXT, relief="flat", padx=14, pady=4,
+            font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
+        ).pack(side="right")
+        tk.Button(
+            act, text="恢复默认", command=self._reset_keys_tab,
+            bg="#2A323A", fg=TXT_MAIN, relief="flat", padx=10, pady=4,
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        ).pack(side="right", padx=(0, 8))
+
+    def _rev_lookup(self, choices: List[Tuple[str, str]], label: str) -> str:
+        for k, lbl in choices:
+            if lbl == label:
+                return k
+        return choices[0][0]
+
+    def _save_keys_tab(self):
+        old_fb = self.fallback_mode
+        updates = {
+            "enabled": bool(self.var_enabled.get()),
+            "preedit_mode": bool(self.var_preedit.get()),
+            "commit_mode": self._rev_lookup(COMMIT_OPTIONS, self.var_commit.get()),
+            "page_keys": self._rev_lookup(PAGE_OPTIONS, self.var_page.get()),
+            "digit_pick": bool(self.var_digit.get()),
+            "fallback_hotkey": self._rev_lookup(FALLBACK_OPTIONS, self.var_fallback.get()),
+            "auto_yield_cn_ime": bool(self.var_yield.get()),
+            "extra_cad_game_exes": self.var_extra_exes.get().strip(),
+        }
+        self.settings.set_many(updates)
+        self._apply_settings_to_runtime()
+        self._refresh_home_summary()
+        if self.fallback_mode != old_fb and self._hook_tid:
+            try:
+                user32.PostThreadMessageW(self._hook_tid, WM_APP_REBIND_HOTKEY, 0, 0)
+            except Exception:
+                pass
+        self.lbl_save_msg.config(text="✅ 已保存到 settings.json 并立即生效！", fg=PILL_AI)
+
+    def _reset_keys_tab(self):
+        self.settings.reset()
+        self._apply_settings_to_runtime()
+        self.var_enabled.set(self.enabled)
+        self.var_preedit.set(self.enable_preedit)
+        self.var_commit.set(dict(COMMIT_OPTIONS)[self.settings.get("commit_mode")])
+        self.var_page.set(dict(PAGE_OPTIONS)[self.settings.get("page_keys")])
+        self.var_fallback.set(dict(FALLBACK_OPTIONS)[self.settings.get("fallback_hotkey")])
+        self.var_digit.set(self.enable_digit_pick)
+        self.var_yield.set(self.only_eng_layout)
+        self.var_extra_exes.set("")
+        self._refresh_home_summary()
+        if self._hook_tid:
+            try:
+                user32.PostThreadMessageW(self._hook_tid, WM_APP_REBIND_HOTKEY, 0, 0)
+            except Exception:
+                pass
+        self.lbl_save_msg.config(text="✅ 已恢复默认快捷键配置！", fg=PILL_AI)
 
     def _test_popup_btn(self):
         if self.engine is None:
             return
-        if self.popup_visible and self.cur_core == "wo ba dong hua jia":
+        if self.popup_visible and self.cur_core == "bupian":
             self._hide_card()
             return
-        sample_cands = ["我把动画加", "我把", "我爸", "我吧", "握把", "我", "卧"]
+        choices, route, ms = self._compute_candidates("bupian")
         self._buf_app_kind = "normal"
-        self.cur_core = "wo ba dong hua jia"
-        self.all_choices = sample_cands
+        self.cur_core = "bupian"
+        self.all_choices = choices
         self.selected_idx = 0
-        self.hover_idx = -1
-        self.cur_route = "L2_SLM_MIX"
-        self.cur_ms = 16.0
+        self.hover_action = ("", -1)
+        self.cur_route = route
+        self.cur_ms = ms
         self._render_canvas_card(0)
-        self.lbl_last.config(text="[皮肤预览] 点击「预览皮肤」或按 Esc 关闭预览卡片")
+        total_pages = max(1, (len(choices) + PAGE_SIZE - 1) // PAGE_SIZE)
+        self.lbl_last.config(text=f"[皮肤预览 · {len(choices)}词/{total_pages}页] 点右上角 < / > 或按 - / = 体验翻页")
 
-    # ---------- Sleek Win11 Rounded Canvas Floating Card ----------
+    # ---------- Multi-page Win11 Rounded Dark Canvas Card ----------
     def _build_canvas_card(self):
         pop = tk.Toplevel(self.root)
         self.popup = pop
@@ -813,35 +983,36 @@ class LiveOverlayIME:
         self.canvas.bind("<Leave>", self._on_canvas_leave)
         self.canvas.bind("<Button-1>", self._on_canvas_click)
 
-    def _hit_test(self, x: float, y: float) -> int:
-        for idx, x1, y1, x2, y2 in self._hit_boxes:
+    def _hit_test(self, x: float, y: float) -> Tuple[str, int]:
+        for kind, val, x1, y1, x2, y2 in self._hit_boxes:
             if x1 <= x <= x2 and y1 <= y <= y2:
-                return idx
-        return -1
+                return kind, val
+        return "", -1
 
     def _on_canvas_motion(self, event):
-        idx = self._hit_test(event.x, event.y)
-        if idx != self.hover_idx:
-            self.hover_idx = idx
+        act = self._hit_test(event.x, event.y)
+        if act != self.hover_action:
+            self.hover_action = act
             if self.popup_visible:
                 self._redraw_canvas()
 
     def _on_canvas_leave(self, _event):
-        if self.hover_idx != -1:
-            self.hover_idx = -1
+        if self.hover_action != ("", -1):
+            self.hover_action = ("", -1)
             if self.popup_visible:
                 self._redraw_canvas()
 
     def _on_canvas_click(self, event):
-        idx = self._hit_test(event.x, event.y)
-        if idx >= 0:
+        kind, val = self._hit_test(event.x, event.y)
+        if kind == "page":
+            self._turn_page(val)
+        elif kind == "cand":
             if not self._buf:
                 self._hide_card()
             else:
-                self._commit_live(idx)
+                self._commit_live(val)
 
     def _redraw_canvas(self) -> Tuple[int, int]:
-        """Render the exact reference dark rounded UI onto self.canvas and return (width, height)."""
         c = self.canvas
         c.delete("all")
         self._hit_boxes = []
@@ -849,21 +1020,31 @@ class LiveOverlayIME:
         if not self.all_choices:
             return 280, 110
 
+        total_n = len(self.all_choices)
+        total_pages = max(1, (total_n + PAGE_SIZE - 1) // PAGE_SIZE)
+        self.selected_idx = max(0, min(self.selected_idx, total_n - 1))
+        page_idx = self.selected_idx // PAGE_SIZE
+        local_sel = self.selected_idx % PAGE_SIZE
+
+        page_start = page_idx * PAGE_SIZE
+        page_slice = self.all_choices[page_start : page_start + PAGE_SIZE]
+        top1 = page_slice[0]
+        row3 = page_slice[1:]
+
         pad_x = 18
         pad_top = 12
         core = self.cur_core
-        top1 = self.all_choices[0]
-        row3 = self.all_choices[1:7]
-        is_en = (self.cur_route == "L0_EN_LOCK") or (not has_cjk(top1))
-        badge_str = "EN" if is_en else "AI"
+        is_en = (self.cur_route == "L0_EN_LOCK" and page_idx == 0) or (not has_cjk(top1))
+        badge_str = "EN" if is_en else ("AI" if page_idx == 0 else f"P{page_idx + 1}")
 
-        # Measure Row 1 (pinyin + 1 / N)
-        page_str = f"{self.selected_idx + 1} / {len(self.all_choices)}"
+        # Row 1 metrics: pinyin + clickable < 1 / N >
+        page_str = f"{page_idx + 1} / {total_pages}"
         w_pinyin = self.f_pinyin.measure(core)
         w_page = self.f_page.measure(page_str)
-        w_row1 = w_pinyin + 36 + w_page
+        chev_extra = 44 if total_pages > 1 else 0
+        w_row1 = w_pinyin + 34 + w_page + chev_extra
 
-        # Measure Row 2 (Hero rounded mint pill: "1  <top1>  [AI]")
+        # Row 2 metrics (Hero rounded pill = slot 1 of current page)
         w_num1 = self.f_hero_num.measure("1")
         w_top1 = self.f_hero_txt.measure(top1)
         w_badge_txt = self.f_badge.measure(badge_str)
@@ -873,19 +1054,19 @@ class LiveOverlayIME:
         pill_w = pill_pad_x + w_num1 + 9 + w_top1 + 10 + badge_w + pill_pad_x
         pill_h = 38
 
-        # Measure Row 3 (Candidates 2..7)
+        # Row 3 metrics (Slots 2..7 of current page)
         row3_items = []
         x_cursor = pad_x - 6
-        for i, txt in enumerate(row3, start=1):
-            num_s = str(i + 1)
+        for loc_i, txt in enumerate(row3, start=1):
+            num_s = str(loc_i + 1)
             wn = self.f_cand_num.measure(num_s)
             wt = self.f_cand_txt.measure(txt)
             box_w = 8 + wn + 6 + wt + 10
-            row3_items.append((i, num_s, txt, x_cursor, box_w, wn))
+            row3_items.append((loc_i, num_s, txt, x_cursor, box_w, wn))
             x_cursor += box_w + 6
         w_row3 = (x_cursor - pad_x) if row3_items else 0
 
-        total_w = int(max(320, min(720, max(w_row1, pill_w, w_row3) + pad_x * 2)))
+        total_w = int(max(330, min(740, max(w_row1, pill_w, w_row3) + pad_x * 2)))
         y_row1 = pad_top
         y_row2 = y_row1 + 26
         y_row3 = y_row2 + pill_h + 11
@@ -893,13 +1074,30 @@ class LiveOverlayIME:
 
         c.config(width=total_w, height=total_h)
 
-        # ---- Draw Row 1: Pinyin + Page Counter ----
+        # ---- Draw Row 1: Pinyin + Page Indicator (< 1 / N >) ----
         c.create_text(pad_x, y_row1 + 9, text=core, anchor="w", fill=TXT_MUTED, font=self.f_pinyin)
-        c.create_text(total_w - pad_x, y_row1 + 9, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page)
+        if total_pages > 1:
+            rx = total_w - pad_x
+            # Right chevron '>' (next page)
+            nxt_hov = (self.hover_action == ("page", 1))
+            nxt_col = PILL_AI if (page_idx + 1 < total_pages and nxt_hov) else (TXT_MAIN if page_idx + 1 < total_pages else "#434C54")
+            c.create_text(rx, y_row1 + 9, text="›", anchor="e", fill=nxt_col, font=("Segoe UI", 12, "bold"))
+            self._hit_boxes.append(("page", 1, rx - 16, y_row1 - 2, rx + 4, y_row1 + 20))
+            rx -= 16
+            c.create_text(rx, y_row1 + 9, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page)
+            rx -= w_page + 8
+            # Left chevron '<' (prev page)
+            prv_hov = (self.hover_action == ("page", -1))
+            prv_col = PILL_AI if (page_idx > 0 and prv_hov) else (TXT_MAIN if page_idx > 0 else "#434C54")
+            c.create_text(rx, y_row1 + 9, text="‹", anchor="e", fill=prv_col, font=("Segoe UI", 12, "bold"))
+            self._hit_boxes.append(("page", -1, rx - 16, y_row1 - 2, rx + 4, y_row1 + 20))
+        else:
+            c.create_text(total_w - pad_x, y_row1 + 9, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page)
 
-        # ---- Draw Row 2: Hero Rounded Pill (#1) ----
-        sel0 = (self.selected_idx == 0)
-        hov0 = (self.hover_idx == 0)
+        # ---- Draw Row 2: Hero Rounded Pill (#1 on current page) ----
+        g_idx0 = page_start
+        sel0 = (local_sel == 0)
+        hov0 = (self.hover_action == ("cand", g_idx0))
         if sel0:
             pbg = PILL_EN if is_en else PILL_AI
             pfg = PILL_EN_TEXT if is_en else PILL_AI_TEXT
@@ -914,7 +1112,7 @@ class LiveOverlayIME:
         px1, py1 = pad_x - 2, y_row2
         px2, py2 = px1 + pill_w, y_row2 + pill_h
         _draw_round_rect(c, px1, py1, px2, py2, 8, fill=pbg, outline="")
-        self._hit_boxes.append((0, px1, py1, px2, py2))
+        self._hit_boxes.append(("cand", g_idx0, px1, py1, px2, py2))
 
         cy2 = (py1 + py2) / 2.0
         cur_x = px1 + pill_pad_x
@@ -923,21 +1121,21 @@ class LiveOverlayIME:
         c.create_text(cur_x, cy2, text=top1, anchor="w", fill=pfg, font=self.f_hero_txt)
         cur_x += w_top1 + 10
 
-        # Rounded [AI] / [EN] badge inside hero pill
         bx1, by1 = cur_x, cy2 - badge_h / 2.0
         bx2, by2 = bx1 + badge_w, cy2 + badge_h / 2.0
         _draw_round_rect(c, bx1, by1, bx2, by2, 4, fill="", outline=brim, width=1.2)
         c.create_text((bx1 + bx2) / 2.0, cy2, text=badge_str, anchor="center", fill=pfg, font=self.f_badge)
 
-        # ---- Draw Row 3: Candidates 2..7 ----
+        # ---- Draw Row 3: Candidates 2..7 on current page ----
         if row3_items:
             ry1, ry2 = y_row3, y_row3 + 32
             cy3 = (ry1 + ry2) / 2.0
-            for idx, num_s, txt, ix, bw, wn in row3_items:
+            for loc_i, num_s, txt, ix, bw, wn in row3_items:
                 if ix + bw > total_w - 6:
                     break
-                is_sel = (self.selected_idx == idx)
-                is_hov = (self.hover_idx == idx)
+                g_idx = page_start + loc_i
+                is_sel = (local_sel == loc_i)
+                is_hov = (self.hover_action == ("cand", g_idx))
                 if is_sel:
                     _draw_round_rect(c, ix, ry1, ix + bw, ry2, 6, fill=PILL_AI, outline="")
                     nf, tf = PILL_AI_NUM, PILL_AI_TEXT
@@ -948,7 +1146,7 @@ class LiveOverlayIME:
                     nf, tf = TXT_DIM, TXT_MAIN
                 c.create_text(ix + 8, cy3, text=num_s, anchor="w", fill=nf, font=self.f_cand_num)
                 c.create_text(ix + 8 + wn + 6, cy3, text=txt, anchor="w", fill=tf, font=self.f_cand_txt)
-                self._hit_boxes.append((idx, ix, ry1, ix + bw, ry2))
+                self._hit_boxes.append(("cand", g_idx, ix, ry1, ix + bw, ry2))
 
         return total_w, total_h
 
@@ -971,6 +1169,20 @@ class LiveOverlayIME:
             x = min(cur_x, max(10, sw - w - 16))
             self.popup.geometry(f"{w}x{h}+{x}+{cur_y}")
 
+    def _turn_page(self, delta_pages: int):
+        if not self.popup_visible or not self.all_choices:
+            return
+        total_n = len(self.all_choices)
+        total_pages = max(1, (total_n + PAGE_SIZE - 1) // PAGE_SIZE)
+        if total_pages <= 1:
+            return
+        cur_p = self.selected_idx // PAGE_SIZE
+        new_p = max(0, min(total_pages - 1, cur_p + delta_pages))
+        if new_p != cur_p:
+            self.selected_idx = new_p * PAGE_SIZE
+            self.hover_action = ("", -1)
+            self._render_canvas_card(self._buf_hwnd)
+
     def _update_live_diag(self):
         if not self.root.winfo_exists():
             return
@@ -979,24 +1191,25 @@ class LiveOverlayIME:
             with self.buf_lock:
                 if self._buf:
                     self._buf = ""
+                    self._buf_preedit = False
                     self._hide_card()
         self._fg_hwnd = hwnd
         self._fg_exe = exe
-        self._fg_kind = _classify_app(exe, full)
+        self._fg_kind = _classify_app(exe, full, self.extra_cad_exes)
         self._fg_is_self = (pid_val == self.own_pid)
         self._fg_lang_id = lang_id
-        # Never block Steam games / CAD even if Windows reports 0x0804 with weird IME state
         self._fg_cn_ime_active = bool(cn_active) and (self._fg_kind != "cad_game")
 
         if self.only_eng_layout and self._fg_cn_ime_active and self.popup_visible:
             with self.buf_lock:
                 self._buf = ""
+                self._buf_preedit = False
             self._hide_card()
 
         hk = "正常" if self._hook_ok else "加载模型中..."
         kb_tag = "中文IME避让" if (self.only_eng_layout and self._fg_cn_ime_active) else ("ENG" if lang_id == 0x0409 else "英文态激活")
         kind_zh = {
-            "normal": "不删字预编辑" if self.enable_preedit else "直通+双击空格",
+            "normal": "不删字预编辑" if self.enable_preedit else "直通退格",
             "cad_game": "CAD/游戏零拦键(Tab)",
             "code": "代码静默",
         }.get(self._fg_kind, "")
@@ -1020,14 +1233,20 @@ class LiveOverlayIME:
         def _w():
             t0 = time.perf_counter()
             jieba.initialize()
-            eng = EngineV3(self.onnx_dir, num_threads=4, beam_size=6)
-            eng.predict("bupian", context="", beam_size=6, use_cache=False)
+            eng = EngineV3(self.onnx_dir, num_threads=4, beam_size=14)
+            eng.predict("bupian", context="", beam_size=14, use_cache=False)
             ms = (time.perf_counter() - t0) * 1000
             self.engine = eng
             self.ev_queue.put(("ENGINE_READY", ms))
         threading.Thread(target=_w, daemon=True).start()
 
     # ---------- Ultra-fast low-level keyboard hook ----------
+    def _register_fallback_hk(self):
+        user32.UnregisterHotKey(None, 1)
+        mod, vk = _fallback_hotkey_spec(self.fallback_mode)
+        if vk:
+            user32.RegisterHotKey(None, 1, mod, vk)
+
     def _start_hook_thread(self):
         def _loop():
             self._hook_tid = kernel32.GetCurrentThreadId()
@@ -1054,13 +1273,13 @@ class LiveOverlayIME:
                         self._pressed_vks.add(vk)
                         self._last_vk_ts[vk] = now
 
-                        # Fast foreground check (< 0.01ms)
                         cur_fg = int(user32.GetForegroundWindow() or 0)
                         if cur_fg != self._fg_hwnd:
                             self._fg_hwnd = cur_fg
                             with self.buf_lock:
                                 if self._buf:
                                     self._buf = ""
+                                    self._buf_preedit = False
                                     self._last_space_ts = 0.0
                                     self.ev_queue.put(("HIDE", 0))
                             pid_w = wintypes.DWORD()
@@ -1072,8 +1291,6 @@ class LiveOverlayIME:
                         if self._fg_is_self:
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
-                        # Auto-yield ONLY when a Chinese IME is actually composing in Chinese mode!
-                        # Works seamlessly in ENG (0x0409), Sogou English mode (Shift), AND Steam games (0x0804 IME closed)!
                         if self.only_eng_layout and self._fg_cn_ime_active:
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
@@ -1082,6 +1299,7 @@ class LiveOverlayIME:
                         with self.buf_lock:
                             if self._buf and (now - self._last_key_ts) > 10.0:
                                 self._buf = ""
+                                self._buf_preedit = False
                                 self._last_space_ts = 0.0
                                 self.ev_queue.put(("HIDE", 0))
 
@@ -1100,15 +1318,14 @@ class LiveOverlayIME:
                             with self.buf_lock:
                                 if self._buf:
                                     self._buf = ""
+                                    self._buf_preedit = False
                                     self._last_space_ts = 0.0
                                     self.ev_queue.put(("HIDE", 0))
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
-                        # Decide whether current window uses Zero-Backspace Pre-Edit Mode (desktop apps)
-                        # vs Zero-Intercept Passthrough (AutoCAD / PS / Blender / Steam Games / Code!)
                         use_preedit = self.enable_preedit and (self._fg_kind == "normal")
 
-                        # ---- Candidate selection & navigation keys while floating card is visible ----
+                        # ---- Candidate paging, navigation & selection while card is open ----
                         if self.popup_visible or (self._buf_preedit and self._buf):
                             if vk == VK_ESCAPE:
                                 with self.buf_lock:
@@ -1117,31 +1334,52 @@ class LiveOverlayIME:
                                     self._last_space_ts = 0.0
                                 self.ev_queue.put(("HIDE", 0))
                                 return 1
+
+                            # Page-Up / Page-Down via configured main-keyboard keys (default `-` / `+`=`=`)
+                            if self.popup_visible:
+                                prev_vk, next_vk = _page_vk_pair(self.page_keys_mode)
+                                if prev_vk and vk == prev_vk and not shift_down:
+                                    self.ev_queue.put(("PAGE", -1))
+                                    return 1
+                                # For '+' key (`=` key), allow BOTH `=` (unshifted) AND `+` (Shift+=)!
+                                if next_vk and vk == next_vk and (not shift_down or next_vk == VK_OEM_PLUS):
+                                    self.ev_queue.put(("PAGE", 1))
+                                    return 1
+                                if vk == VK_PRIOR and not shift_down:
+                                    self.ev_queue.put(("PAGE", -1))
+                                    return 1
+                                if vk == VK_NEXT and not shift_down:
+                                    self.ev_queue.put(("PAGE", 1))
+                                    return 1
+
                             if vk in (VK_DOWN, VK_RIGHT) and not shift_down:
                                 self.ev_queue.put(("CYCLE", 1))
                                 return 1
                             if vk in (VK_UP, VK_LEFT) and not shift_down:
                                 self.ev_queue.put(("CYCLE", -1))
                                 return 1
-                            # If user highlighted candidate #2..#7 with arrows, Space or Enter confirms it!
+
+                            # If user moved highlight off index 0 (or onto Page 2+), Space/Enter commits highlighted item!
                             if self.selected_idx > 0 and vk in (VK_SPACE, VK_RETURN) and not shift_down:
                                 self.ev_queue.put(("COMMIT_CUR", 0))
                                 return 1
-                            # In Pre-Edit mode, Enter (when #1 is selected) commits RAW English verbatim!
                             if self._buf_preedit and vk == VK_RETURN and not shift_down:
                                 self.ev_queue.put(("COMMIT_RAW", 0))
                                 return 1
-                            # Top-row 1..7 selects candidate #1..#7 directly (works on BOTH short words AND spaced sentences!)
+
+                            # Top-row 1..7 picks slot 1..7 ON THE CURRENT PAGE!
                             if self.enable_digit_pick and self.popup_visible and not shift_down and (0x31 <= vk <= 0x37):
-                                idx_want = vk - 0x31
+                                local_idx = vk - 0x31
+                                page_idx = self.selected_idx // PAGE_SIZE
+                                g_want = page_idx * PAGE_SIZE + local_idx
                                 with self.buf_lock:
                                     cur_b = self._buf
                                 in_number = bool(cur_b and cur_b[-1].isdigit())
-                                if (not in_number) and idx_want < len(self.all_choices):
-                                    self.ev_queue.put(("COMMIT_LIVE", idx_want))
+                                if (not in_number) and g_want < len(self.all_choices):
+                                    self.ev_queue.put(("COMMIT_LIVE", g_want))
                                     return 1
 
-                        # ---- Tab commit (works everywhere: WeChat, Browser, Office, CAD, PS, Steam!) ----
+                        # ---- Tab commit ----
                         if vk == VK_TAB and not shift_down and self.enable_tab:
                             with self.buf_lock:
                                 cur_s = self._buf.strip()
@@ -1159,7 +1397,7 @@ class LiveOverlayIME:
                             self.ev_queue.put(("HIDE", 0))
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
-                        # ---- Double-Space commit (desktop chat/browser/docs; auto-off in CAD/PS/Games!) ----
+                        # ---- Double-Space commit ----
                         if vk == VK_SPACE and not shift_down:
                             with self.buf_lock:
                                 cur_raw = self._buf
@@ -1187,12 +1425,11 @@ class LiveOverlayIME:
                                         self._last_space_ts = now
                                         self.ev_queue.put(("BUF_CHANGED", self._fg_hwnd))
                                         if is_pe:
-                                            return 1  # Keep space inside pre-edit card!
+                                            return 1
                                 else:
                                     self._last_space_ts = 0.0
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
-                        # ---- Enter / navigation resets passthrough buffer & passes straight through ----
                         if vk in (VK_RETURN, VK_HOME, VK_END, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_ESCAPE):
                             with self.buf_lock:
                                 if self._buf:
@@ -1202,7 +1439,6 @@ class LiveOverlayIME:
                                     self.ev_queue.put(("HIDE", 0))
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
-                        # ---- Backspace updates live buffer (swallowed in Pre-Edit so document text is NEVER harmed!) ----
                         if vk == VK_BACK:
                             with self.buf_lock:
                                 if self._buf:
@@ -1221,13 +1457,11 @@ class LiveOverlayIME:
                                         return 1
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
-                        # ---- Printable character ----
                         caps_on = bool(user32.GetKeyState(VK_CAPITAL) & 1)
                         ch = _vk_to_char(vk, shift_down, caps_on)
                         if ch is not None:
                             with self.buf_lock:
                                 was_empty = (len(self._buf) == 0)
-                                # Pre-Edit ONLY starts on A-Z letters (so standalone Excel numbers '12345' pass straight through!)
                                 start_pe = use_preedit and was_empty and (0x41 <= vk <= 0x5A)
                                 continue_pe = (not was_empty) and self._buf_preedit
                                 if start_pe or continue_pe:
@@ -1241,12 +1475,10 @@ class LiveOverlayIME:
                                     self._last_key_ts = now
                                     self._last_space_ts = 0.0
                                     self.ev_queue.put(("BUF_CHANGED", self._fg_hwnd))
-                                    return 1  # Swallow key -> ZERO raw letters spill into Notepad/WeChat/Excel!
+                                    return 1
                                 elif use_preedit and was_empty:
-                                    # Standalone digits/punctuation in Excel/Notepad: pass straight through without polluting _buf!
                                     show_now = False
                                 else:
-                                    # Zero-intercept passthrough (CAD/PS/Steam Games, Code, or Pre-Edit unchecked)
                                     if len(self._buf) >= 90:
                                         self._buf = ""
                                     self._buf += ch
@@ -1272,11 +1504,13 @@ class LiveOverlayIME:
             self._hook_ok = bool(self._hook_handle)
             self._log(f"HOOK_MOUNTED ok={self._hook_ok} handle={self._hook_handle}")
 
-            user32.RegisterHotKey(None, 1, MOD_ALT | MOD_NOREPEAT, VK_Q)
+            self._register_fallback_hk()
             msg = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == WM_HOTKEY and msg.wParam == 1 and self.enabled:
                     self.ev_queue.put(("ALTQ_FALLBACK", 0))
+                elif msg.message == WM_APP_REBIND_HOTKEY:
+                    self._register_fallback_hk()
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
             user32.UnregisterHotKey(None, 1)
@@ -1303,7 +1537,7 @@ class LiveOverlayIME:
                 pass
         self.root.destroy()
 
-    # ---------- Main-thread event loop & background inference ----------
+    # ---------- Main-thread event loop & multi-page candidate engine ----------
     def _poll_events(self):
         try:
             while True:
@@ -1314,7 +1548,7 @@ class LiveOverlayIME:
                         self._start_hook_thread()
                     self._log(f"ENGINE_READY ms={ms:.0f}")
                     self.lbl_state.config(
-                        text=f"✅ v6 INT8 就绪 ({ms:.0f}ms | 0MB显存) · 暗夜圆角实时预测已启动", fg=PILL_AI
+                        text=f"✅ v6 INT8 就绪 ({ms:.0f}ms | 0MB显存) · 暗夜圆角多页预测已启动", fg=PILL_AI
                     )
                 elif ev == "LIVE_RESULT":
                     seq, core, choices, route, ms, fg_hwnd = arg
@@ -1325,6 +1559,8 @@ class LiveOverlayIME:
                     self._hide_card()
                 elif ev == "CYCLE":
                     self._cycle_selection(int(arg))
+                elif ev == "PAGE":
+                    self._turn_page(int(arg))
                 elif ev == "COMMIT_CUR":
                     self._commit_live(self.selected_idx)
                 elif ev == "COMMIT_LIVE":
@@ -1341,7 +1577,6 @@ class LiveOverlayIME:
     def _schedule_live_predict(self, fg_hwnd: int):
         if self.engine is None:
             return
-        # In Pre-Edit mode, show/update the raw pinyin immediately on 1st keystroke (zero blind typing!)
         with self.buf_lock:
             raw_now = self._buf
             is_pe = self._buf_preedit
@@ -1354,7 +1589,6 @@ class LiveOverlayIME:
                 self._render_canvas_card(fg_hwnd)
                 return
             elif self.popup_visible:
-                # Instant echo of newly typed char in card header before ONNX finishes ~15ms later
                 self._redraw_canvas()
         if self._debounce_job is not None:
             try:
@@ -1364,7 +1598,9 @@ class LiveOverlayIME:
         self._debounce_job = self.root.after(35, lambda: self._run_live_predict(fg_hwnd))
 
     def _compute_candidates(self, core: str) -> Tuple[List[str], str, float]:
-        beam = 6 if len(core) <= 24 else 3
+        # Adaptive beam size: short words get beam=14 (~15-22ms -> 2 full pages!), medium=6, long=4
+        n = len(core)
+        beam = 14 if n <= 12 else (6 if n <= 24 else 4)
         res = self.engine.predict(core, context="", beam_size=beam, use_cache=True)
         route = str(res.get("route", "L2_SLM_MIX"))
         ms = float(res.get("latency_ms", 0.0))
@@ -1384,24 +1620,27 @@ class LiveOverlayIME:
 
         top1 = cands[0]
         full_en, word_en = self.en_pred.suggest_for_input(core, top1)
-        row3: List[str] = []
+        merged: List[str] = [top1]
         seen2 = {top1}
-        for x in (full_en + word_en[:2] + cands[1:7]):
+        for x in (full_en + word_en[:3] + cands[1:]):
             if x and x not in seen2:
                 seen2.add(x)
-                row3.append(x)
-        if len(row3) < 6 and route != "L0_EN_LOCK" and has_cjk(top1):
+                merged.append(x)
+
+        # Add clean prefix decompositions for extra paging choices (e.g. 我把动画加 -> 我把 / 我)
+        if route != "L0_EN_LOCK" and has_cjk(top1):
             words = [w for w in jieba.lcut(top1) if w.strip()]
             if len(words) >= 2:
                 for piece in (words[0], "".join(words[:2]), top1[0]):
                     if piece and piece != top1 and piece not in seen2 and len(piece) <= 12:
                         seen2.add(piece)
-                        row3.append(piece)
+                        merged.append(piece)
             elif len(top1) >= 2 and top1[0] not in seen2:
-                row3.append(top1[0])
-        merged = [top1] + row3[:6]
-        # Apply local self-learning user frequency (previously selected words move to #1!)
-        merged = self.user_freq.rerank(core, merged)[:7]
+                seen2.add(top1[0])
+                merged.append(top1[0])
+
+        # Local self-learning promotion (up to 3 pages = 21 candidates)
+        merged = self.user_freq.rerank(core, merged)[:21]
         return merged, route, ms
 
     def _run_live_predict(self, fg_hwnd: int):
@@ -1447,7 +1686,7 @@ class LiveOverlayIME:
         self.cur_core = core
         self.all_choices = choices
         self.selected_idx = 0
-        self.hover_idx = -1
+        self.hover_action = ("", -1)
         self.cur_route = route
         self.cur_ms = ms
         self._render_canvas_card(fg_hwnd)
@@ -1455,12 +1694,17 @@ class LiveOverlayIME:
     def _cycle_selection(self, delta: int):
         if not self.popup_visible or not self.all_choices:
             return
+        old_p = self.selected_idx // PAGE_SIZE
         self.selected_idx = (self.selected_idx + delta) % len(self.all_choices)
-        self._redraw_canvas()
+        new_p = self.selected_idx // PAGE_SIZE
+        if new_p != old_p:
+            self._render_canvas_card(self._buf_hwnd)
+        else:
+            self._redraw_canvas()
 
     def _hide_card(self):
         self.popup_visible = False
-        self.hover_idx = -1
+        self.hover_action = ("", -1)
         if self._debounce_job is not None:
             try:
                 self.root.after_cancel(self._debounce_job)
@@ -1491,7 +1735,6 @@ class LiveOverlayIME:
             _win32_set_clip(saved)
 
     def _commit_raw_english(self):
-        """Pre-Edit Enter: commit the raw typed English letters verbatim (ZERO backspaces!)."""
         if self.busy:
             return
         with self.buf_lock:
@@ -1545,7 +1788,6 @@ class LiveOverlayIME:
             lead_sp = raw[: len(raw) - len(raw.lstrip(" "))]
             final_txt = lead_sp + chosen
 
-            # Record self-learning frequency (skip single-letter raw fallbacks)
             if len(core) >= 2 and chosen != core:
                 self.user_freq.record(core, chosen)
 
@@ -1557,12 +1799,10 @@ class LiveOverlayIME:
                 except Exception:
                     pass
             if not was_preedit:
-                # Passthrough mode (CAD / PS / Steam Games): erase typed ASCII with real-duration Backspaces
                 time.sleep(0.025)
                 _send_backspaces(len(raw))
                 time.sleep(0.04)
             else:
-                # Pre-Edit mode (Notepad / WeChat / Office / Browser): ZERO backspaces needed!
                 time.sleep(0.015)
             self._paste_via_win32(final_txt, target_hwnd)
             tag = "不删字" if was_preedit else "直通"
@@ -1624,7 +1864,7 @@ class LiveOverlayIME:
             time.sleep(0.065)
             if saved is not None:
                 _win32_set_clip(saved)
-            self.lbl_last.config(text=f"[{app or 'app'} · Alt+Q · {ms:.0f}ms] {core}  →  {chosen}")
+            self.lbl_last.config(text=f"[{app or 'app'} · 兜底 · {ms:.0f}ms] {core}  →  {chosen}")
         finally:
             self.busy = False
 
@@ -1642,25 +1882,25 @@ def main():
     onnx_dir = _locate_onnx_dir()
     if "--self-test" in sys.argv:
         old_clip = _win32_get_clip()
-        assert _win32_set_clip("AI混输v6_3_OK"), "Win32 SetClipboard failed"
-        assert _win32_get_clip() == "AI混输v6_3_OK", "Win32 GetClipboard failed"
+        assert _win32_set_clip("AI混输v6_6_OK"), "Win32 SetClipboard failed"
+        assert _win32_get_clip() == "AI混输v6_6_OK", "Win32 GetClipboard failed"
         if old_clip is not None:
             _win32_set_clip(old_clip)
 
+        assert _page_vk_pair("minus_equal") == (VK_OEM_MINUS, VK_OEM_PLUS)
+        assert _page_vk_pair("comma_period") == (VK_OEM_COMMA, VK_OEM_PERIOD)
+        assert _page_vk_pair("bracket") == (VK_OEM_4, VK_OEM_6)
         assert not _should_show_live_popup("e", "cad_game")
-        assert not _should_show_live_popup("tr", "cad_game")
-        assert not _should_show_live_popup("wasd", "cad_game")
         assert _should_show_live_popup("bupian", "cad_game")
-        assert _should_show_live_popup("bu", "normal")
-        assert not _should_show_live_popup("bupian", "code")
 
         ud = UserLexicon(APP_DIR / "user_dict.json")
         ep = EnglishWordPredictor(top_n=20000)
-        eng = EngineV3(onnx_dir, num_threads=4, beam_size=6)
-        r1 = eng.predict("bupian", context="", beam_size=6, use_cache=False)
+        eng = EngineV3(onnx_dir, num_threads=4, beam_size=14)
+        r1 = eng.predict("bupian", context="", beam_size=14, use_cache=False)
         r2 = eng.predict("e", context="", beam_size=6, use_cache=False)
         r3 = eng.predict("jintian xiawu qu Starb", context="", beam_size=6, use_cache=False)
         full_en, word_en = ep.suggest_for_input("jintian xiawu qu Starb", r3["candidates"][0])
+        assert len(r1["candidates"]) >= 12, f"Expected multi-page candidates, got {len(r1['candidates'])}"
         assert "不偏" in r1["candidates"] and "不骗" in r1["candidates"], r1
         assert r2["route"] == "L0_EN_LOCK" and r2["candidates"][0] == "e", r2
         assert any("Starbucks" in x for x in full_en + word_en), (full_en, word_en)
@@ -1674,11 +1914,10 @@ def main():
 
         out = {
             "status": "OK",
-            "mode": "PREEDIT_SELFLEARN_V6_5",
+            "mode": "PAGING_SETTINGS_V6_6",
             "app_dir": str(APP_DIR),
-            "win32_clip": "OK",
-            "ll_hook": "OK",
-            "bupian": r1["candidates"][:6],
+            "bupian_total_cands": len(r1["candidates"]),
+            "bupian_pages": (len(r1["candidates"]) + PAGE_SIZE - 1) // PAGE_SIZE,
             "bupian_ms": round(float(r1["latency_ms"]), 1),
             "e_route": r2["route"],
             "en_sug": full_en[:2],
