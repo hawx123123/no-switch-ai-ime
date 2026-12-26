@@ -49,7 +49,7 @@ See [`MODEL_CARD.md`](./MODEL_CARD.md) for full category breakdowns, ablation hi
 ## Quick Start / 快速上手
 
 ### Option 1: Portable Windows Release (No Python Needed)
-1. Download **`no-switch-ai-ime-v0.6.5-win64-portable.zip`** from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) (includes standalone `AI混输v6.exe` + 83 MiB INT8 ONNX model).
+1. Download **`no-switch-ai-ime-v0.6.7-win64-portable.zip`** from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) (includes standalone `AI混输v6.exe` + 83 MiB INT8 ONNX model).
 2. Unzip anywhere (Unicode/Chinese folder paths supported) and double-click `AI混输v6.exe`.
 3. Keep Windows on English keyboard (`ENG`), minimize the control window, and start typing!
 
