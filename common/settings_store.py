@@ -9,7 +9,7 @@ from typing import Any, Dict
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "enabled": True,
     "preedit_mode": True,              # Desktop apps: hold letters in card (0 backspaces!)
-    "commit_mode": "tab_and_dblspace", # "tab_and_dblspace" | "tab_only" | "dblspace_only"
+    "commit_mode": "space_and_tab",    # "space_and_tab" | "tab_and_dblspace" | "tab_only" | "dblspace_only"
     "page_keys": "minus_equal",        # "minus_equal" (- / =+) | "comma_period" (, / .) | "bracket" ([ / ]) | "none"
     "digit_pick": True,                # Top-row 1..7 picks candidate on current page
     "fallback_hotkey": "alt_q",        # "alt_q" | "alt_w" | "f9" | "none"

@@ -175,7 +175,8 @@ TXT_DIM = "#6F7A84"
 
 # Human-readable option maps for Settings UI
 COMMIT_OPTIONS = [
-    ("tab_and_dblspace", "Tab + 双击空格（推荐）"),
+    ("space_and_tab", "单空格 + Tab（搜狗/微信手感，推荐）"),
+    ("tab_and_dblspace", "Tab + 双击空格（整句带空格混输）"),
     ("tab_only", "仅 Tab 键上屏"),
     ("dblspace_only", "仅双击空格上屏"),
 ]
@@ -617,7 +618,8 @@ class LiveOverlayIME:
         # Live runtime flags synced from self.settings
         self.enabled: bool = True
         self.enable_preedit: bool = True
-        self.enable_dblspace: bool = True
+        self.enable_single_space: bool = True
+        self.enable_dblspace: bool = False
         self.enable_tab: bool = True
         self.enable_digit_pick: bool = True
         self.only_eng_layout: bool = True
@@ -664,7 +666,7 @@ class LiveOverlayIME:
         self._fg_lang_id: int = 0x0409
         self._fg_cn_ime_active: bool = False
 
-        self.root.title("AI 无切换中英混输 v6.6（+/-翻页 · 快捷键控制页 · 日用开源版）")
+        self.root.title("AI 无切换中英混输 v6.7（单空格直上屏 · +/-翻页 · 快捷键控制页）")
         self.root.geometry("710x490")
         self.root.configure(bg=BG_APP)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -680,8 +682,9 @@ class LiveOverlayIME:
         d = self.settings.data
         self.enabled = bool(d.get("enabled", True))
         self.enable_preedit = bool(d.get("preedit_mode", True))
-        cm = str(d.get("commit_mode", "tab_and_dblspace"))
-        self.enable_tab = cm in ("tab_and_dblspace", "tab_only")
+        cm = str(d.get("commit_mode", "space_and_tab"))
+        self.enable_single_space = (cm == "space_and_tab")
+        self.enable_tab = cm in ("space_and_tab", "tab_and_dblspace", "tab_only")
         self.enable_dblspace = cm in ("tab_and_dblspace", "dblspace_only")
         self.page_keys_mode = str(d.get("page_keys", "minus_equal"))
         self.enable_digit_pick = bool(d.get("digit_pick", True))
@@ -704,7 +707,7 @@ class LiveOverlayIME:
         # Header + Tab Switcher
         hdr = tk.Frame(outer, bg=BG_APP)
         hdr.pack(fill="x", pady=(0, 8))
-        tk.Label(hdr, text="AI 无切换中英混输 · v6.6", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
+        tk.Label(hdr, text="AI 无切换中英混输 · v6.7", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
 
         tab_bar = tk.Frame(hdr, bg=BG_PANEL, padx=3, pady=3, highlightbackground=BORDER_CARD, highlightthickness=1)
         tab_bar.pack(side="right")
@@ -796,7 +799,7 @@ class LiveOverlayIME:
         ).pack(side="right", padx=(0, 8))
 
     def _refresh_home_summary(self):
-        cm_label = dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), "Tab + 双击空格")
+        cm_label = dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), "单空格 + Tab（搜狗/微信手感，推荐）")
         pg_label = dict(PAGE_OPTIONS).get(self.settings.get("page_keys"), "主键盘 - / + (=)")
         fb_label = dict(FALLBACK_OPTIONS).get(self.settings.get("fallback_hotkey"), "Alt + Q")
         pe_str = "开启（字母不落盘、零退格不删字）" if self.enable_preedit else "关闭（直通退格模式）"
@@ -1209,7 +1212,7 @@ class LiveOverlayIME:
         hk = "正常" if self._hook_ok else "加载模型中..."
         kb_tag = "中文IME避让" if (self.only_eng_layout and self._fg_cn_ime_active) else ("ENG" if lang_id == 0x0409 else "英文态激活")
         kind_zh = {
-            "normal": "不删字预编辑" if self.enable_preedit else "直通退格",
+            "normal": ("单空格+不删字" if self.enable_single_space else "不删字预编辑") if self.enable_preedit else "直通退格",
             "cad_game": "CAD/游戏零拦键(Tab)",
             "code": "代码静默",
         }.get(self._fg_kind, "")
@@ -1397,11 +1400,18 @@ class LiveOverlayIME:
                             self.ev_queue.put(("HIDE", 0))
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
-                        # ---- Double-Space commit ----
+                        # ---- Single-Space / Double-Space commit (desktop ONLY; auto-off in CAD/PS/Games!) ----
                         if vk == VK_SPACE and not shift_down:
                             with self.buf_lock:
                                 cur_raw = self._buf
                                 is_pe = self._buf_preedit
+                            # 1) Single-Space mode (WeChat/Sogou muscle memory: 1 Space commits immediately!
+                            #    Pure English words like `hello`/`GPT` automatically append a trailing space!)
+                            if self.enable_single_space and self._fg_kind == "normal" and cur_raw.strip():
+                                self._last_space_ts = 0.0
+                                self.ev_queue.put(("COMMIT_SPACE", 0))
+                                return 1
+                            # 2) Double-Space mode
                             if (
                                 self.enable_dblspace
                                 and self._fg_kind == "normal"
@@ -1562,9 +1572,11 @@ class LiveOverlayIME:
                 elif ev == "PAGE":
                     self._turn_page(int(arg))
                 elif ev == "COMMIT_CUR":
-                    self._commit_live(self.selected_idx)
+                    self._commit_live(self.selected_idx, from_single_space=False)
+                elif ev == "COMMIT_SPACE":
+                    self._commit_live(self.selected_idx, from_single_space=True)
                 elif ev == "COMMIT_LIVE":
-                    self._commit_live(int(arg))
+                    self._commit_live(int(arg), from_single_space=False)
                 elif ev == "COMMIT_RAW":
                     self._commit_raw_english()
                 elif ev == "ALTQ_FALLBACK":
@@ -1755,7 +1767,7 @@ class LiveOverlayIME:
         finally:
             self.busy = False
 
-    def _commit_live(self, idx_zero: int):
+    def _commit_live(self, idx_zero: int, from_single_space: bool = False):
         if self.busy or self.engine is None:
             return
         with self.buf_lock:
@@ -1786,7 +1798,11 @@ class LiveOverlayIME:
                 idx_zero = 0
             chosen = self.all_choices[idx_zero]
             lead_sp = raw[: len(raw) - len(raw.lstrip(" "))]
-            final_txt = lead_sp + chosen
+            # Smart Single-Space English spacing:
+            #   Chinese (`不偏`) -> NO extra space (100% WeChat/Sogou feel)
+            #   Pure English (`hello`, `GPT`, `I`) -> KEEP trailing space so `hello world` flows naturally!
+            trail_en_sp = " " if (from_single_space and not has_cjk(chosen)) else ""
+            final_txt = lead_sp + chosen + trail_en_sp
 
             if len(core) >= 2 and chosen != core:
                 self.user_freq.record(core, chosen)
@@ -1805,7 +1821,7 @@ class LiveOverlayIME:
             else:
                 time.sleep(0.015)
             self._paste_via_win32(final_txt, target_hwnd)
-            tag = "不删字" if was_preedit else "直通"
+            tag = "单空格" if from_single_space else ("不删字" if was_preedit else "直通")
             self.lbl_last.config(text=f"[{app or 'app'} · {tag} · {self.cur_ms:.0f}ms] {core}  →  {chosen}")
         finally:
             self.busy = False
@@ -1914,7 +1930,7 @@ def main():
 
         out = {
             "status": "OK",
-            "mode": "PAGING_SETTINGS_V6_6",
+            "mode": "SINGLE_SPACE_V6_7",
             "app_dir": str(APP_DIR),
             "bupian_total_cands": len(r1["candidates"]),
             "bupian_pages": (len(r1["candidates"]) + PAGE_SIZE - 1) // PAGE_SIZE,

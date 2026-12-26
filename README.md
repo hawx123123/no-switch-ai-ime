@@ -66,7 +66,7 @@ python infer/tray_converter_v6.py
 ### Controls Cheat Sheet / 快捷键速查（可在「快捷键与设置」页自由修改）
 | Action | Default Shortcut |
 |---|---|
-| Commit `#1 [AI]` candidate | `Tab` · Double-Space (desktop) · `1` · Mouse click |
+| Commit `#1 [AI]` candidate | **Single `Space`** (WeChat/Sogou muscle memory; pure English auto-keeps trailing space!) · `Tab` · `1` · Mouse click |
 | Pick candidate `#2 ~ #7` on current page | Top-row `2`–`7` · Arrow keys + `Space`/`Tab`/`Enter` · Mouse click |
 | Page Up / Page Down candidates (2–3 pages) | Main keyboard **`-` / `+` (`=`)** · `PgUp` / `PgDn` · Click `‹ / ›` |
 | Commit raw English verbatim (Pre-Edit) | `Enter` |
