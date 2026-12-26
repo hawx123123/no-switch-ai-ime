@@ -139,21 +139,30 @@ SILENT_CODE_EXES = {
     "cmd.exe", "powershell.exe", "pwsh.exe", "mintty.exe", "alacritty.exe",
 }
 
-# Built-in CAD / Adobe / DCC / Actual Games (NOT steam.exe / steamwebhelper.exe chat client!)
-CAD_GAME_EXES = {
+# CAD / Adobe / DCC apps (zero-intercept passthrough for e/l/tr/v/b; live card at >=3 letters in text boxes)
+CAD_EXES = {
     "acad.exe", "acadlt.exe", "zwcad.exe", "gcad.exe", "revit.exe", "rhino.exe",
     "sketchup.exe", "3dsmax.exe", "maya.exe", "blender.exe", "c4d.exe", "cinema 4d.exe",
     "photoshop.exe", "illustrator.exe", "afterfx.exe", "adobe premiere pro.exe",
     "indesign.exe", "lightroom.exe", "figma.exe",
+}
+
+# PC / Steam Games (Game Chat Gate: 100% silent during combat/WASD/1234/QWER; activates ONLY after pressing Enter/chat key!)
+GAME_EXES = {
     "cs2.exe", "csgo.exe", "dota2.exe",
     "valorant-win64-shipping.exe", "riotclientservices.exe", "league of legends.exe",
     "tslgame.exe", "overwatch.exe", "r5apex.exe", "naraka.exe", "yuanshen.exe",
     "starrail.exe", "zenlesszonezero.exe", "b1-win64-shipping.exe", "eldenring.exe",
     "cyberpunk2077.exe", "bg3.exe", "bg3_dx11.exe", "palworld-win64-shipping.exe",
     "helldivers2.exe", "monsterhunterwilds.exe", "gta5.exe", "rdr2.exe",
-    "minecraft.exe", "javaw.exe",
+    "minecraft.exe", "javaw.exe", "deltaforceclient-win64-shipping.exe",
+    "marvel-win64-shipping.exe", "poe2.exe", "pathofexile.exe", "destiny2.exe",
+    "warframe.x64.exe", "rustclient.exe", "escapefromtarkov.exe",
 }
-CAD_GAME_SUBSTRS = ("-win64-shipping", "ue4game", "ue5game", "unityplayer", "steamapps\\common")
+GAME_SUBSTRS = (
+    "-win64-shipping", "ue4game", "ue5game", "unityplayer",
+    "steamapps\\common", "epic games\\", "wegamelauncher", "riot games\\", "xboxgames\\",
+)
 
 # Palette
 BG_APP = "#14181B"
@@ -191,6 +200,11 @@ FALLBACK_OPTIONS = [
     ("alt_w", "Alt + W"),
     ("f9", "F9 单键"),
     ("none", "关闭兜底热键"),
+]
+GAME_GATE_OPTIONS = [
+    ("enter_only", "按 Enter 打开聊天框后才激活（防战斗误弹，推荐）"),
+    ("enter_y_t", "按 Enter / Y / T 打开聊天框后激活（适配 CS2 / MC）"),
+    ("always", "游戏内随时激活（敲满 3 字母弹出）"),
 ]
 
 # Win32 API setup
@@ -466,15 +480,18 @@ def _get_foreground_info() -> Tuple[int, str, str, int, int, bool]:
         return 0, "", "", 0, 0x0409, False
 
 
-def _classify_app(exe_name: str, full_path: str, extra_cad_exes: Optional[set[str]] = None) -> str:
+def _classify_app(exe_name: str, full_path: str, extra_game_exes: Optional[set[str]] = None) -> str:
+    """Return 'code', 'cad', 'game', or 'normal'."""
     if exe_name in SILENT_CODE_EXES:
         return "code"
-    if exe_name in CAD_GAME_EXES or (extra_cad_exes and exe_name in extra_cad_exes):
-        return "cad_game"
+    if exe_name in CAD_EXES:
+        return "cad"
+    if exe_name in GAME_EXES or (extra_game_exes and exe_name in extra_game_exes):
+        return "game"
     norm = full_path.replace("/", "\\")
-    for sub in CAD_GAME_SUBSTRS:
+    for sub in GAME_SUBSTRS:
         if sub in norm:
-            return "cad_game"
+            return "game"
     return "normal"
 
 
@@ -512,13 +529,34 @@ def _vk_to_char(vk: int, shift_down: bool, caps_on: bool) -> Optional[str]:
     return None
 
 
+def _has_native_text_caret(fg_hwnd: int) -> bool:
+    """Return True if the foreground window exposes an active Win32 text caret (e.g. text input box / CAD MTEXT)."""
+    try:
+        if not fg_hwnd:
+            return False
+        pid = wintypes.DWORD()
+        tid = user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(pid))
+        if not tid:
+            return False
+        gti = GUITHREADINFO()
+        gti.cbSize = ctypes.sizeof(GUITHREADINFO)
+        if user32.GetGUIThreadInfo(tid, ctypes.byref(gti)):
+            return bool(gti.hwndCaret) and (gti.rcCaret.right > gti.rcCaret.left or gti.rcCaret.bottom > gti.rcCaret.top)
+    except Exception:
+        pass
+    return False
+
+
 def _should_show_live_popup(buf: str, app_kind: str) -> bool:
     s = buf.strip()
     if not s or app_kind == "code":
         return False
+    # Must start with an ASCII letter (prevents digits like 1/2/3/4 weapon keys or CAD coordinates 100,200 triggering!)
+    if not ("a" <= s[0].lower() <= "z"):
+        return False
     if len(s) < 2:
         return False
-    if app_kind == "cad_game":
+    if app_kind in ("cad", "game"):
         if len(s) < 3:
             return False
         low = s.lower().replace(" ", "")
@@ -625,6 +663,7 @@ class LiveOverlayIME:
         self.only_eng_layout: bool = True
         self.page_keys_mode: str = "minus_equal"
         self.fallback_mode: str = "alt_q"
+        self.game_chat_gate: str = "enter_only"
         self.extra_cad_exes: set[str] = set()
         self._apply_settings_to_runtime()
 
@@ -635,6 +674,9 @@ class LiveOverlayIME:
         self._buf_hwnd: int = 0
         self._buf_app: str = ""
         self._buf_app_kind: str = "normal"
+        self._game_chat_open: bool = False
+        self._game_chat_ts: float = 0.0
+        self._fg_has_caret: bool = False
         self.popup_visible: bool = False
         self.busy: bool = False
 
@@ -666,8 +708,8 @@ class LiveOverlayIME:
         self._fg_lang_id: int = 0x0409
         self._fg_cn_ime_active: bool = False
 
-        self.root.title("AI 无切换中英混输 v6.7（单空格直上屏 · +/-翻页 · 快捷键控制页）")
-        self.root.geometry("710x490")
+        self.root.title("AI 无切换中英混输 v6.8（游戏防误弹门控 · 单空格直上屏 · +/-翻页）")
+        self.root.geometry("720x525")
         self.root.configure(bg=BG_APP)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -689,6 +731,7 @@ class LiveOverlayIME:
         self.page_keys_mode = str(d.get("page_keys", "minus_equal"))
         self.enable_digit_pick = bool(d.get("digit_pick", True))
         self.fallback_mode = str(d.get("fallback_hotkey", "alt_q"))
+        self.game_chat_gate = str(d.get("game_chat_gate", "enter_only"))
         self.only_eng_layout = bool(d.get("auto_yield_cn_ime", True))
         self.extra_cad_exes = self.settings.parse_extra_exes()
 
@@ -707,7 +750,7 @@ class LiveOverlayIME:
         # Header + Tab Switcher
         hdr = tk.Frame(outer, bg=BG_APP)
         hdr.pack(fill="x", pady=(0, 8))
-        tk.Label(hdr, text="AI 无切换中英混输 · v6.7", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
+        tk.Label(hdr, text="AI 无切换中英混输 · v6.8", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
 
         tab_bar = tk.Frame(hdr, bg=BG_PANEL, padx=3, pady=3, highlightbackground=BORDER_CARD, highlightthickness=1)
         tab_bar.pack(side="right")
@@ -802,21 +845,23 @@ class LiveOverlayIME:
         cm_label = dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), "单空格 + Tab（搜狗/微信手感，推荐）")
         pg_label = dict(PAGE_OPTIONS).get(self.settings.get("page_keys"), "主键盘 - / + (=)")
         fb_label = dict(FALLBACK_OPTIONS).get(self.settings.get("fallback_hotkey"), "Alt + Q")
+        gg_label = dict(GAME_GATE_OPTIONS).get(self.settings.get("game_chat_gate"), "按 Enter 打开聊天框后才激活")
         pe_str = "开启（字母不落盘、零退格不删字）" if self.enable_preedit else "关闭（直通退格模式）"
         dg_str = "开启（主键盘 1~7 直选当前页）" if self.enable_digit_pick else "关闭"
         yd_str = "开启（切回搜狗/微信中文态自动休眠）" if self.only_eng_layout else "关闭"
         txt = (
             "【当前快捷键配置总览】\n"
             f"  • 首选上屏触发键   ：{cm_label}\n"
-            f"  • 候选词上下翻页   ：{pg_label}  （也可点浮窗右上角 < / > 或 ↑↓←→）\n"
+            f"  • 候选词上下翻页   ：{pg_label}  （也可点浮窗右上角 ‹ / › 或 ↑↓←→）\n"
             f"  • 候选数字直选     ：{dg_str}\n"
+            f"  • 游戏内防误弹机制 ：{gg_label}\n"
             f"  • 日常软件预编辑   ：{pe_str}\n"
             f"  • 兜底强转热键     ：{fb_label}  |  原样英文上屏：Enter  |  取消：Esc\n"
             f"  • 智能避让中文输入 ：{yd_str}\n\n"
             "【场景特性】\n"
-            "  • 记事本 / 微信 / Office / Excel / 浏览器：不删字预编辑，独立数字(12345)原样直通；\n"
-            "  • AutoCAD / PS / Blender / Steam 游戏：自动零拦键直通（e/tr/WASD 0ms 放行，敲3字母出词按Tab上屏）；\n"
-            "  • 本地词频自学习：每次手动选过的词自动置顶（保存在 user_freq.json）。"
+            "  • 记事本 / 微信 / Office / Excel / 浏览器：单空格直上屏 + 不删字预编辑，独立数字(12345)原样直通；\n"
+            "  • Steam / PC 游戏：战斗中按 1234/QWER/WASD 100% 静默绝不弹窗！按 Enter 开聊天框后才唤醒；\n"
+            "  • AutoCAD / PS / Blender：e/l/tr/v/b 与坐标数字零弹窗，文字框敲 3 字母出词按 Tab 上屏。"
         )
         self.lbl_summary.config(text=txt)
 
@@ -828,6 +873,7 @@ class LiveOverlayIME:
         self.var_commit = tk.StringVar(value=dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), COMMIT_OPTIONS[0][1]))
         self.var_page = tk.StringVar(value=dict(PAGE_OPTIONS).get(self.settings.get("page_keys"), PAGE_OPTIONS[0][1]))
         self.var_fallback = tk.StringVar(value=dict(FALLBACK_OPTIONS).get(self.settings.get("fallback_hotkey"), FALLBACK_OPTIONS[0][1]))
+        self.var_game_gate = tk.StringVar(value=dict(GAME_GATE_OPTIONS).get(self.settings.get("game_chat_gate"), GAME_GATE_OPTIONS[0][1]))
         self.var_preedit = tk.BooleanVar(value=self.enable_preedit)
         self.var_digit = tk.BooleanVar(value=self.enable_digit_pick)
         self.var_yield = tk.BooleanVar(value=self.only_eng_layout)
@@ -849,11 +895,12 @@ class LiveOverlayIME:
 
         _add_option_row(0, "首选上屏键：", self.var_commit, COMMIT_OPTIONS)
         _add_option_row(1, "候选上下翻页键：", self.var_page, PAGE_OPTIONS)
-        _add_option_row(2, "兜底强转热键：", self.var_fallback, FALLBACK_OPTIONS)
+        _add_option_row(2, "游戏内防误弹门控：", self.var_game_gate, GAME_GATE_OPTIONS)
+        _add_option_row(3, "兜底强转热键：", self.var_fallback, FALLBACK_OPTIONS)
 
         # Checkboxes row
         chk_f = tk.Frame(box, bg=BG_PANEL)
-        chk_f.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 6))
+        chk_f.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 6))
         for var, txt in (
             (self.var_preedit, "日常软件不删字预编辑"),
             (self.var_digit, "主键盘 1~7 选候选"),
@@ -866,24 +913,24 @@ class LiveOverlayIME:
                 font=("Microsoft YaHei UI", 9),
             ).pack(side="left", padx=(0, 16))
 
-        # Extra CAD/Game exes
-        tk.Label(box, text="自定义零拦键软件：", fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).grid(
-            row=4, column=0, sticky="w", pady=(8, 2), padx=(0, 14)
+        # Extra Game/CAD exes
+        tk.Label(box, text="自定义游戏进程名：", fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).grid(
+            row=5, column=0, sticky="w", pady=(8, 2), padx=(0, 14)
         )
         ent = tk.Entry(
             box, textvariable=self.var_extra_exes, width=42,
             bg=BG_INPUT, fg=TXT_MAIN, insertbackground=PILL_AI, relief="flat",
             highlightthickness=1, highlightbackground=BORDER_CARD, font=("Consolas", 9),
         )
-        ent.grid(row=4, column=1, sticky="we", pady=(8, 2))
+        ent.grid(row=5, column=1, sticky="we", pady=(8, 2))
         tk.Label(
-            box, text="（逗号分隔 exe 名，如 solidworks.exe, mygame.exe —— 将自动关闭预编辑与双击空格，仅用 Tab 转换）",
+            box, text="（逗号分隔 exe 名，如 mygame.exe, game2.exe —— 战斗中完全静默，仅按 Enter 开聊天框后才激活）",
             fg=TXT_DIM, bg=BG_PANEL, font=("Microsoft YaHei UI", 8),
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
         # Action buttons
         act = tk.Frame(box, bg=BG_PANEL)
-        act.grid(row=6, column=0, columnspan=2, sticky="we", pady=(8, 0))
+        act.grid(row=7, column=0, columnspan=2, sticky="we", pady=(8, 0))
         self.lbl_save_msg = tk.Label(act, text="修改后点击“保存并立即生效”，自动写入 settings.json", fg=TXT_MUTED, bg=BG_PANEL, font=("Microsoft YaHei UI", 9))
         self.lbl_save_msg.pack(side="left")
 
@@ -913,6 +960,7 @@ class LiveOverlayIME:
             "page_keys": self._rev_lookup(PAGE_OPTIONS, self.var_page.get()),
             "digit_pick": bool(self.var_digit.get()),
             "fallback_hotkey": self._rev_lookup(FALLBACK_OPTIONS, self.var_fallback.get()),
+            "game_chat_gate": self._rev_lookup(GAME_GATE_OPTIONS, self.var_game_gate.get()),
             "auto_yield_cn_ime": bool(self.var_yield.get()),
             "extra_cad_game_exes": self.var_extra_exes.get().strip(),
         }
@@ -934,6 +982,7 @@ class LiveOverlayIME:
         self.var_commit.set(dict(COMMIT_OPTIONS)[self.settings.get("commit_mode")])
         self.var_page.set(dict(PAGE_OPTIONS)[self.settings.get("page_keys")])
         self.var_fallback.set(dict(FALLBACK_OPTIONS)[self.settings.get("fallback_hotkey")])
+        self.var_game_gate.set(dict(GAME_GATE_OPTIONS)[self.settings.get("game_chat_gate")])
         self.var_digit.set(self.enable_digit_pick)
         self.var_yield.set(self.only_eng_layout)
         self.var_extra_exes.set("")
@@ -1196,12 +1245,14 @@ class LiveOverlayIME:
                     self._buf = ""
                     self._buf_preedit = False
                     self._hide_card()
+            self._game_chat_open = False
         self._fg_hwnd = hwnd
         self._fg_exe = exe
         self._fg_kind = _classify_app(exe, full, self.extra_cad_exes)
         self._fg_is_self = (pid_val == self.own_pid)
         self._fg_lang_id = lang_id
-        self._fg_cn_ime_active = bool(cn_active) and (self._fg_kind != "cad_game")
+        self._fg_has_caret = _has_native_text_caret(hwnd) if hwnd else False
+        self._fg_cn_ime_active = bool(cn_active) and (self._fg_kind not in ("cad", "game"))
 
         if self.only_eng_layout and self._fg_cn_ime_active and self.popup_visible:
             with self.buf_lock:
@@ -1211,9 +1262,11 @@ class LiveOverlayIME:
 
         hk = "正常" if self._hook_ok else "加载模型中..."
         kb_tag = "中文IME避让" if (self.only_eng_layout and self._fg_cn_ime_active) else ("ENG" if lang_id == 0x0409 else "英文态激活")
+        game_st = "游戏聊天已激活" if self._game_chat_open else "游戏战斗静默(按Enter开聊)"
         kind_zh = {
             "normal": ("单空格+不删字" if self.enable_single_space else "不删字预编辑") if self.enable_preedit else "直通退格",
-            "cad_game": "CAD/游戏零拦键(Tab)",
+            "cad": "CAD/PS零拦键(Tab)",
+            "game": game_st,
             "code": "代码静默",
         }.get(self._fg_kind, "")
         with self.buf_lock:
@@ -1306,7 +1359,7 @@ class LiveOverlayIME:
                                 self._last_space_ts = 0.0
                                 self.ev_queue.put(("HIDE", 0))
 
-                        if is_repeat and self._fg_kind == "cad_game" and vk != VK_BACK:
+                        if is_repeat and self._fg_kind in ("cad", "game") and vk != VK_BACK:
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
                         ctrl_down = _is_key_down(VK_CONTROL)
@@ -1316,6 +1369,39 @@ class LiveOverlayIME:
 
                         if vk in (VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_CAPITAL, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+
+                        # ---- Game Combat Silence Gate: ZERO popups on 1234/QWER/WASD until user presses Enter (or caret box)! ----
+                        if self._fg_kind == "game" and self.game_chat_gate != "always" and not self._fg_has_caret:
+                            if self._game_chat_open and (now - self._game_chat_ts) > 15.0 and not self._buf:
+                                self._game_chat_open = False
+                            if not self._game_chat_open:
+                                open_vks = (VK_RETURN,) if self.game_chat_gate == "enter_only" else (VK_RETURN, ord("Y"), ord("T"), ord("U"))
+                                if vk in open_vks and not (ctrl_down or alt_down or shift_down or win_down):
+                                    self._game_chat_open = True
+                                    self._game_chat_ts = now
+                                return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+                            else:
+                                self._game_chat_ts = now
+                                if vk == VK_RETURN and not shift_down and not (self.popup_visible and self.selected_idx > 0):
+                                    self._game_chat_open = False
+                                    self.popup_visible = False
+                                    with self.buf_lock:
+                                        if self._buf:
+                                            self._buf = ""
+                                            self._buf_preedit = False
+                                            self._last_space_ts = 0.0
+                                            self.ev_queue.put(("HIDE", 0))
+                                    return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+                                if vk == VK_ESCAPE:
+                                    self._game_chat_open = False
+                                    self.popup_visible = False
+                                    with self.buf_lock:
+                                        if self._buf:
+                                            self._buf = ""
+                                            self._buf_preedit = False
+                                            self._last_space_ts = 0.0
+                                            self.ev_queue.put(("HIDE", 0))
+                                    return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
                         if ctrl_down or alt_down or win_down:
                             with self.buf_lock:
@@ -1378,7 +1464,7 @@ class LiveOverlayIME:
                                 with self.buf_lock:
                                     cur_b = self._buf
                                 in_number = bool(cur_b and cur_b[-1].isdigit())
-                                if (not in_number) and g_want < len(self.all_choices):
+                                if cur_b and (not in_number) and g_want < len(self.all_choices):
                                     self.ev_queue.put(("COMMIT_LIVE", g_want))
                                     return 1
 
@@ -1424,7 +1510,7 @@ class LiveOverlayIME:
                                 return 1
                             with self.buf_lock:
                                 if self._buf and len(self._buf) < 90:
-                                    if self._fg_kind == "cad_game" and len(self._buf.strip()) <= 2:
+                                    if self._fg_kind in ("cad", "game") and len(self._buf.strip()) <= 2:
                                         self._buf = ""
                                         self._buf_preedit = False
                                         self._last_space_ts = 0.0
@@ -1486,7 +1572,8 @@ class LiveOverlayIME:
                                     self._last_space_ts = 0.0
                                     self.ev_queue.put(("BUF_CHANGED", self._fg_hwnd))
                                     return 1
-                                elif use_preedit and was_empty:
+                                elif was_empty and not (0x41 <= vk <= 0x5A):
+                                    # Never start a buffer on standalone digits/punctuation (Excel 12345, CAD 100,200, Game 1234!)
                                     show_now = False
                                 else:
                                     if len(self._buf) >= 90:
@@ -1906,8 +1993,9 @@ def main():
         assert _page_vk_pair("minus_equal") == (VK_OEM_MINUS, VK_OEM_PLUS)
         assert _page_vk_pair("comma_period") == (VK_OEM_COMMA, VK_OEM_PERIOD)
         assert _page_vk_pair("bracket") == (VK_OEM_4, VK_OEM_6)
-        assert not _should_show_live_popup("e", "cad_game")
-        assert _should_show_live_popup("bupian", "cad_game")
+        assert not _should_show_live_popup("e", "cad")
+        assert not _should_show_live_popup("123a", "game")
+        assert _should_show_live_popup("bupian", "game")
 
         ud = UserLexicon(APP_DIR / "user_dict.json")
         ep = EnglishWordPredictor(top_n=20000)
@@ -1930,7 +2018,7 @@ def main():
 
         out = {
             "status": "OK",
-            "mode": "SINGLE_SPACE_V6_7",
+            "mode": "GAME_CHAT_GATE_V6_8",
             "app_dir": str(APP_DIR),
             "bupian_total_cands": len(r1["candidates"]),
             "bupian_pages": (len(r1["candidates"]) + PAGE_SIZE - 1) // PAGE_SIZE,

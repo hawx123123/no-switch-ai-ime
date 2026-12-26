@@ -20,7 +20,8 @@ Meanwhile, existing LLM-based IMEs either rely on slow cloud APIs or eat **2–4
 - **45M Deep-Encoder Shallow-Decoder (`8+2L × 512d`) ONNX INT8 model (`83 MiB`)** trained from scratch on 3.62M clean public mixed sentences for **< $5 USD** on cloud GPUs.
 - **Dual-Mode Windows Assistant (`v6.5`)**:
   - **WeChat / Notepad / Office / Excel / Browsers**: *Zero-Backspace Pre-Edit Mode* — letters stay inside the sleek Windows 11 rounded dark floating card until confirmed (`Tab` / Double-Space / `1~7` / click), while standalone numbers (`12345`) pass straight through natively.
-  - **AutoCAD / Photoshop / Blender / Steam Games**: *Zero-Intercept Passthrough* — single/2-letter commands (`e`, `l`, `tr`, `co`, `v`, `b`) and `WASD` pass through in `0.00 ms` with zero popup; typing 3+ letters inside CAD `MTEXT` or Steam chat floats a topmost non-activating (`WS_EX_NOACTIVATE`) candidate card!
+  - **Steam / PC Games**: *Game Combat Silence Gate* — 100% silent while gaming (`WASD`, `1234`, `QWER`, `E/F/R` NEVER pop up a card!); automatically activates only when you press **`Enter`** (or `Y`/`T` in Settings) to open in-game chat, and returns to silence after sending (`Enter` / `Esc`).
+  - **AutoCAD / Photoshop / Blender**: *Zero-Intercept Passthrough* — single/2-letter commands (`e`, `l`, `tr`, `co`, `v`, `b`) and coordinate digits (`100,200`) pass through in `0.00 ms` with zero popup; typing 3+ letters inside CAD `MTEXT` floats a topmost non-activating (`WS_EX_NOACTIVATE`) candidate card!
 - **Local Self-Learning Word Frequency** (`user_freq.json`) + **Editable Hotword Dictionary** (`user_dict.json`) + **< 0.04 ms English Whole-Word Completion** (`Starb → Starbucks`).
 - **Auto-Yield to Chinese IMEs**: Detects active Chinese IME composition via Win32 `WM_IME_CONTROL` and sleeps automatically if you switch to Sogou / WeChat / Microsoft Pinyin.
 

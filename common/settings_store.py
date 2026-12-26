@@ -14,7 +14,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "digit_pick": True,                # Top-row 1..7 picks candidate on current page
     "fallback_hotkey": "alt_q",        # "alt_q" | "alt_w" | "f9" | "none"
     "auto_yield_cn_ime": True,         # Auto-sleep when Sogou/WeChat/MS Pinyin is in Chinese mode
-    "extra_cad_game_exes": "",         # Comma-separated custom zero-intercept EXEs (e.g. "mygame.exe, solidworks.exe")
+    "game_chat_gate": "enter_only",    # "enter_only" | "enter_y_t" | "always"
+    "extra_cad_game_exes": "",         # Comma-separated custom game/CAD EXEs (e.g. "mygame.exe, solidworks.exe")
 }
 
 
