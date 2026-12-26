@@ -1,0 +1,49 @@
+name: Build Windows Portable EXE
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install runtime dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build transparent Windows executable
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --noconsole --uac-admin `
+            --name "AI混输v6" `
+            --paths "." `
+            --collect-data wordfreq `
+            --collect-data jieba `
+            --collect-binaries onnxruntime `
+            --collect-binaries sentencepiece `
+            --hidden-import common.case_postproc `
+            --hidden-import common.en_complete `
+            --hidden-import common.l0_guard `
+            --hidden-import common.norm_eval `
+            --hidden-import common.tokenizers `
+            --hidden-import common.cased_wp `
+            --hidden-import common.user_dict `
+            --hidden-import common.user_freq `
+            --hidden-import infer.engine_v3 `
+            infer/tray_converter_v6.py
+
+      - name: Upload Windows EXE artifact (attach onnx_v6_prod model on Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: no-switch-ai-ime-win64
+          path: dist/AI混输v6/

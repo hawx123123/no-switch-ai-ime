@@ -1,0 +1,4 @@
+﻿torch>=2.3.0
+pypinyin>=0.51.0
+tqdm>=4.66.0
+datasets>=2.19.0

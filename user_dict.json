@@ -1,0 +1,48 @@
+{
+  "description": "个人词库热更新表：当输入包含 trigger_pinyin 时，将常见误转词 wrong_forms 修正为 target（仅作用于中文/混输路由，绝不碰 L0 纯英文/代码）。",
+  "rules": [
+    {
+      "trigger": "gemini",
+      "wrong": [
+        "个迷你",
+        "哥迷你",
+        "格迷你",
+        "给迷你"
+      ],
+      "target": "Gemini"
+    },
+    {
+      "trigger": "doubao",
+      "wrong": [
+        "都爆",
+        "都报",
+        "逗包",
+        "兜包"
+      ],
+      "target": "豆包"
+    },
+    {
+      "trigger": "deepseek",
+      "wrong": [
+        "低普西克",
+        "地普西克"
+      ],
+      "target": "DeepSeek"
+    },
+    {
+      "trigger": "kimi",
+      "wrong": [
+        "基米",
+        "奇米"
+      ],
+      "target": "Kimi"
+    },
+    {
+      "trigger": "claude",
+      "wrong": [
+        "克劳德"
+      ],
+      "target": "Claude"
+    }
+  ]
+}
