@@ -90,11 +90,20 @@ python -m infer.tray_converter_v6
 
 ---
 
-## Roadmap / 路线图
+## `v10` Roadmap & Call for Community Training / `v10` 技术路线与社区共创招募
+
 - [x] `v6`–`v7` 45M pure-CPU cased Seq2Seq (`0 MB VRAM`, `100%` pure-EN guard, zero-backspace pre-edit, game silence gate)
 - [x] `v8.0-Synergy` Lattice-Guided 45M + Rime Wanxiang billion-char `.gram` (`42 ms` CPU, `51.3%` on 3,871)
 - [x] `v9.0-Qwen4L` (**流韵输入法 · FluxIME**): `91.8M` Asymmetric Qwen2.5-4L Encoder + 2L Decoder (`117 MB` INT8+FP16, `66.8%` on 500-set, `62/65` & `97.6%` span protection on 100-case) + Official Weasel `<0.4ms` Named Pipe Native Shell + `Ctrl+Alt+G` 1-Click Game Mode
-- [ ] `v10` 4-bit (`INT4`) quantization + 14B teacher distillation + bounded motor-typo lattice + local personal confusion flywheel (`~100 MB`, targeting `75–82%` on 500-set & `91–95%` clean pure Chinese)
+- [ ] **`v10` Architecture Roadmap** (targeting **`75–82%`** on 500-case mixed, **`75–82/100`** on 100-case edge protocol, **`91–95%`** clean pure Chinese, still **`< 100 ms` pure CPU & `0 MB` VRAM**):
+  1. **14B+ Teacher Hard-Case Distillation (`14B 大模型定向蒸馏`)**: Distill `200k–500k` hard mixed-language, multi-turn context, long-tail proper noun, and physical QWERTY motor-typo cases using `Qwen2.5-14B/32B` (total cloud GPU cost ~`$2–$5` / `¥10–¥35`).
+  2. **4-Bit (`INT4` / `MatMulNBits`) Quantization (`4-bit 量化提速扩容`)**: Fit a stronger **`120M–180M`** asymmetric pretrained backbone into **`~90–110 MB`** disk while speeding up CPU memory-bandwidth decoding.
+  3. **Bounded Candidate Lattice & Typo-Aware Decoding (`受控词图协同`)**: Train the model to jointly reason over top-K Rime `.gram` lattice candidates and bounded QWERTY adjacency noise.
+  4. **100% Local Personal Confusion Flywheel (`本地个人习惯飞轮`)**: Offline adaptation from each user's own accepted/corrected commits with zero cloud upload.
+
+> **🤝 Welcome Community Training & Collaboration / 欢迎社区接力训练新模型！**  
+> All training (`train/model_v9_asym.py`, `train/train_v9_asym.py`), span-aware tokenizer (`common/v9_tokenizer.py`), and ONNX export scripts (`train/export_v9_onnx.py`) are 100% open-source under **Apache-2.0** (training `v9.0-Qwen4L` from `876k` samples took just **25 minutes on a single RTX 4090**!).  
+> 如果你有闲置 GPU 算力、更丰富的中英混输/中文语料，或对 `14B` 蒸馏、`INT4` CPU 加速、更强的新一代混输模型感兴趣，**非常欢迎直接基于本仓库训练新权重、提 Issue / PR，或把你的模型作为模块一起共建**！
 
 ## License & Third-Party Attributions
 - **FluxIME Code & Training Pipeline**: **Apache License 2.0** (see [`LICENSE`](./LICENSE)).
