@@ -16,6 +16,9 @@
   - **Open 3,871-case ZH / Mixed / Typo Suite** (`compose-test-3871.jsonl`): **`51.30%`** Top-1 / **`62.34%`** Top-5 (**P50 `42.0 ms`**); clean Chinese **`zh_t0_h0 = 67.8%`** (T5 `82.8%`) and **`zh_t0_h1 = 63.7%`** (T5 `82.0%`), surpassing both standalone 45M and standalone Rime.
   - **100-Case ZH-EN Edge-Case Suite**: **`55/100`** Relaxed (`54/100` Exact), **`9/10`** unspaced Chinese, **`6/10`** reconvert cycling, **`6/6`** English/CLI/anti-injection controls.
   - **Our 500-Case Mixed Benchmark** (`benchmark_corpus_500_v2.json`): Pure Chinese **`85.0%`** Top-1 / **`100.0% (40/40)`** Top-5, **`79.8%`** overall Top-5, **`100%`** pure-English/code (`OverSin = 0`, `Halluc = 0`).
+- **Honest Capability Positioning / 客观能力定位**：
+  - **vs. 0.5B / 4B-class On-Device LLMs（对比端侧大模型）**：在标准中文与日常中英混输核心指标上已**逼近同测 0.5B 级端侧模型**（纯中文两档 `67.8% / 63.7%`、Top-5 均超 `82%`，纯 CPU 速度快 **5~20 倍**且 `0 MB` 显存）；100 题中英边缘协议自测集拿到 `55/100`，整体逼近无词图 4B 级多语种模型（`62/100`），其中**无空格长拼音（`9/10`）**、**英文/代码零误转（`6/6`）**与**候选改选（`6/10`）**等细分项已达到甚至反超 4B 级表现。短板在于重度跨音节错拼与超复杂长混输语义仍不及 0.5B+ 预训练大模型。
+  - **vs. Rime / Sogou / WeChat IME（对比传统纯中文输入法）**：在同样接入万象 157 万词库 + 百亿字 `.gram` 的前提下，**纯中文首选率全面超越原生 Rime 单兵**（`67.8% / 63.7%` vs 原生 Rime `60.6% / 60.3%`，净增 `+3.3%~+7.2%`），并补齐了原生 Rime 缺失的免切换中英混输、错拼修复与简拼能力；对比搜狗/微信输入法，纯离线 500 集纯中文首选 **`85.0%`** / Top-5 **`100%`**（虽然云端海量热词与联网纠错仍不及商用云输入法），但在**免 `Shift` 中英混输、AutoCAD/PS 单键命令零误转、Steam 游戏零卡键、100% 纯本地离线隐私安全**方面直击传统输入法痛点。
 
 ---
 
