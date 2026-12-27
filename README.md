@@ -12,39 +12,37 @@
   - Integrates permissive open-source **`librime` + `librime-octagram`** (`BSD-3-Clause`) with **`amzxyz/rime-wanxiang`** 1.57M dictionary (`CC-BY-4.0`) and **`wanxiang-lts-zh-hans.gram`** billion-char LM (`CC-BY-4.0`, mmap-backed, ~26.5 MB private RAM).
   - Trains `v8` (`8+2L × 512d`, 45.1M, `max_src_len=384`) on 1.665M 3-benchmark zero-leakage rows tagged with span-aware Rime drafts (`25%` dynamic draft dropout), then co-scores clean pure-Chinese Rime drafts by reusing encoder cross-attention memory (`~6 ms`).
   - **Modular & Optional**: Automatically enables full `v8.0-Synergy` when `rime_pack/` is present alongside the executable, and seamlessly falls back to lightweight pure-45M mode (`83 MiB` INT8) if `rime_pack/` is omitted.
-- **Record Scores Across All 3 Independent Blind Benchmarks** (`i5-12450H` pure CPU, `0 MB VRAM`):
-  - `compose-test-3871.jsonl` (full 3,871 rows): **`51.30%`** Top-1 / **`62.34%`** Top-5 (**P50 `42.0 ms`**), with clean Chinese **`zh_t0_h0 = 67.8%`** (T5 `82.8%`) and **`zh_t0_h1 = 63.7%`** (T5 `82.0%`), beating both standalone `v7 (45M)` and standalone `Rime Wanxiang`.
-  - Official **UnimeType `dev_zh_en_100.jsonl`**: **`55/100`** Relaxed (`54/100` Exact), **`9/10`** unspaced Chinese, **`6/10`** reconvert cycling (surpassing 4B's `4/10`), **`6/6`** English/CLI/anti-injection controls.
-  - **`benchmark_corpus_500_v2.json`**: Pure Chinese **`85.0%`** Top-1 / **`100.0% (40/40)`** Top-5, **`79.8%`** overall Top-5, **`100%`** pure-English/code (`OverSin = 0`, `Halluc = 0`).
+- **Blind Evaluation Highlights** (`i5-12450H` pure CPU, `0 MB VRAM`):
+  - **Open 3,871-case ZH / Mixed / Typo Suite** (`compose-test-3871.jsonl`): **`51.30%`** Top-1 / **`62.34%`** Top-5 (**P50 `42.0 ms`**); clean Chinese **`zh_t0_h0 = 67.8%`** (T5 `82.8%`) and **`zh_t0_h1 = 63.7%`** (T5 `82.0%`), surpassing both standalone 45M and standalone Rime.
+  - **100-Case ZH-EN Edge-Case Suite**: **`55/100`** Relaxed (`54/100` Exact), **`9/10`** unspaced Chinese, **`6/10`** reconvert cycling, **`6/6`** English/CLI/anti-injection controls.
+  - **Our 500-Case Mixed Benchmark** (`benchmark_corpus_500_v2.json`): Pure Chinese **`85.0%`** Top-1 / **`100.0% (40/40)`** Top-5, **`79.8%`** overall Top-5, **`100%`** pure-English/code (`OverSin = 0`, `Halluc = 0`).
 
 ---
 
-## Benchmarks / 公开盲测对比
+## Benchmarks / 自测成绩单（Intel Core i5-12450H 纯 CPU，`0 MB` 显存）
 
-### 1. vs. UnimeType Official Baselines (`dev_zh_en_100.jsonl` · `eval_zh_en.py`)
+### 1. Open 3,871-Case Chinese / Mixed / Typo Suite & 500-Case Mixed Benchmark
 
-| Model / Engine | Params & Hardware | Exact | **Relaxed** | Convert (90) | Reconvert (10) | Controls (6) | Protected Spans (85) | Latency P50 / P90 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **no-switch `v8.0-Synergy`** | **45M + Rime** · Win CPU (`0 VRAM`) | **54/100** | **55/100** | **49/90** *(unspaced 9/10)* | **6/10 🏆** | **6/6** | 66/85 (77.6%) | **110.5 / 237.2 ms** |
-| UnimeType 3.1 · 4B *(no-lattice)* | 4,000M (89×) · M5 Pro MLX GPU | 57/100 | 62/100 | 58/90 | 4/10 | 6/6 | 84/85 (98.8%) | 247.6 / 491.8 ms |
-| UnimeType 3.1 · 4B *(+client lattice)* | 4,000M (89×) · M5 Pro MLX GPU | 78/100 | 78/100 | 74/90 | 4/10 | 6/6 | 84/85 (98.8%) | 264.3 / 503.5 ms |
-| DeepSeek *(Cloud Eco)* | Cloud API + Full System Prompt | 81/100 | 88/100 | 82/90 | 6/10 | 6/6 | 85/85 (100%) | 484.1 / 940.8 ms |
-| GPT-6.1-Terra *(Cloud Flagship)* | Cloud API + Full System Prompt | 92/100 | 94/100 | 88/90 | 6/10 | 6/6 | 85/85 (100%) | 1601.3 / 2330.7 ms |
+| Benchmark / Bucket | Cases | **no-switch `v8.0-Synergy`** Top-1 | Top-5 | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **500-Case Mixed Corpus (Overall)** | 500 | **62.4%** | **79.8%** | Pure EN/Code **100%**, OverSin **0**, Halluc **0** |
+| └─ `05_纯中文` (Pure Chinese) | 40 | **85.0%** | **100.0%** | 40/40 Top-5 recall |
+| └─ `09_错拼/简拼` (Typo / Jianpin) | 30 | **56.7%** | **70.0%** | +6.7% over `v7` |
+| **3,871-Case Suite (Full Overall)** | 3,871 | **51.30%** | **62.34%** | Pure CPU P50 **`42.0 ms`** / P95 `115.1 ms` |
+| └─ Clean ZH · Normal (`zh_t0_h0`) | 746 | **67.8%** | **82.8%** | +11.0% over `v7` (`56.8%`) |
+| └─ Clean ZH · Hard (`zh_t0_h1`) | 600 | **63.7%** | **82.0%** | +12.3% over `v7` (`51.3%`) |
+| └─ Typo ZH · Normal (`zh_t1_h0`) | 501 | **71.3%** | **79.0%** | Single/light pinyin typos |
+| └─ Typo ZH · Hard (`zh_t1_h1`) | 961 | **29.1%** | **40.1%** | Heavy cross-syllable typos |
+| └─ Mixed ZH-EN · Normal (`mixed_t0_h0`) | 140 | **71.4%** | **86.4%** | Everyday bilingual input |
+| └─ Mixed ZH-EN · Hard (`mixed_t0_h1`) | 180 | **77.2%** | **86.1%** | Long/hard bilingual sentences |
 
-### 2. vs. Zhiyi Models (`compose-test-3871.jsonl` + `benchmark_corpus_500_v2.json`)
+### 2. 100-Case ZH-EN Edge-Case Protocol Suite (Pure CPU, `0 MB VRAM`)
 
-| Bucket | Cases | **no-switch `v8.0-Synergy`** *(Top-1 / Top-5)* | **Zhiyi `0.5B Old`** *(11× params)* | **Zhiyi `0.5B New`** *(11× params)* | **Zhiyi `Feather 1225`** |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Our 500-Set Mixed Corpus** | 500 | 62.4% / **79.8%** *(Pure ZH 85% / T5 100%)* | 63.2% | **64.8%** | — |
-| **Clean ZH · Normal (`zh_t0_h0`)** | 746 *(Fig2: 633)* | **67.8%** / **82.8%** | 69.5% ~ 72.5% | 70.3% ~ 72.9% | **71.2%** |
-| **Clean ZH · Hard (`zh_t0_h1`)** | 600 *(Fig2: 562)* | **63.7%** / **82.0%** | 68.9% | 68.3% | **74.9%** |
-| **Typo ZH · Normal (`zh_t1_h0`)** | 501 *(Fig2: 449)* | **71.3%** / **79.0%** | **85.3%** | 84.9% | 74.8% |
-| **Typo ZH · Hard (`zh_t1_h1`)** | 961 *(Fig2: 851)* | 29.1% / 40.1% | 52.5% | **52.9%** | 46.3% |
-| **Mixed ZH-EN · Normal (`mixed_t0_h0`)** | 140 | 71.4% / **86.4%** | 92.9% | **93.6%** | — |
-| **Mixed ZH-EN · Hard (`mixed_t0_h1`)** | 180 | 77.2% / **86.1%** | 65.6% | **88.9%** | — |
-| **Local Hardware & Pure-CPU P50** | — | **45M+Rime · 42.0 ms · 0 VRAM** | 0.5B Q4 · 200~1159 ms | 0.5B Q4 · 200~1159 ms | Sparse Small Model |
+| Engine | Exact | **Relaxed** | Convert (90) | Unspaced ZH (10) | Reconvert (10) | Controls (6) | Protected Spans (85) | Latency P50 / P90 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **no-switch `v8.0-Synergy`** | **54/100** | **55/100** | **49/90** | **9/10 (90%)** | **6/10 (60%)** | **6/6 (100%)** | 66/85 (77.6%) | **110.5 / 237.2 ms** |
 
-*(Zhiyi figures are cited from the author's published screenshots; `no-switch v8.0-Synergy` was measured strictly end-to-end on Windows Intel Core i5-12450H pure CPU, `0 MB VRAM`.)*
+*(All figures measured locally on Windows Intel Core i5-12450H pure CPU with `0 MB` GPU VRAM and ~224–299 MB process USS RAM.)*
 
 ---
 
@@ -93,7 +91,7 @@ python infer/tray_converter_v6.py
 - [x] `v6` 45M `8+2L×512d` pure-CPU INT8 engine (`0 MB VRAM`, `15 ms` short phrases)
 - [x] `v6.8` Windows 11 rounded dark floating UI, zero-backspace pre-edit, AutoCAD/PS/Steam combat silence gate, local self-learning word frequency
 - [x] `v7.0` 3-benchmark zero-leakage warm-start (`82.5%` pure ZH, jianpin & cross-syllable typo fix)
-- [x] `v8.0-Synergy` Lattice-Guided 45M + Rime Wanxiang billion-char `.gram` synergy (`42 ms` CPU, `51.3%` on 3,871, `55/100` on UnimeType, `100%` pure-EN guard)
+- [x] `v8.0-Synergy` Lattice-Guided 45M + Rime Wanxiang billion-char `.gram` synergy (`42 ms` CPU, `51.3%` on 3,871, `55/100` on 100-case ZH-EN edge suite, `100%` pure-EN guard)
 - [ ] `v9` Asymmetric 120M–150M Pretrained Encoder + 2–3L Shallow Decoder + Rime Lattice (closing remaining heavy-typo & mixed-EN gap at `< 80 ms` pure CPU)
 - [ ] Native Weasel/Rime plugin or lightweight Windows TSF bridge
 
