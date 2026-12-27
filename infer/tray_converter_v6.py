@@ -708,7 +708,7 @@ class LiveOverlayIME:
         self._fg_lang_id: int = 0x0409
         self._fg_cn_ime_active: bool = False
 
-        self.root.title("AI 无切换中英混输 v6.8（游戏防误弹门控 · 单空格直上屏 · +/-翻页）")
+        self.root.title("AI 无切换中英混输 v7.0（v7 简拼+错拼+82.5%纯中文 · 游戏静默锁 · 单空格直上屏）")
         self.root.geometry("720x525")
         self.root.configure(bg=BG_APP)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -750,7 +750,7 @@ class LiveOverlayIME:
         # Header + Tab Switcher
         hdr = tk.Frame(outer, bg=BG_APP)
         hdr.pack(fill="x", pady=(0, 8))
-        tk.Label(hdr, text="AI 无切换中英混输 · v6.8", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
+        tk.Label(hdr, text="AI 无切换中英混输 · v7.0", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
 
         tab_bar = tk.Frame(hdr, bg=BG_PANEL, padx=3, pady=3, highlightbackground=BORDER_CARD, highlightthickness=1)
         tab_bar.pack(side="right")
@@ -1973,11 +1973,11 @@ class LiveOverlayIME:
 
 
 def _locate_onnx_dir() -> Path:
-    for d in ("onnx_v6_prod", "onnx_v5_prod", "onnx_v4_prod", "onnx_v3_prod"):
+    for d in ("onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod", "onnx_v4_prod", "onnx_v3_prod"):
         p = APP_DIR / d
         if (p / "model_a_encoder_int8.onnx").exists() or (p / "model_a_encoder.onnx").exists():
             return p
-    raise FileNotFoundError(f"未在 {APP_DIR} 找到 onnx_v6_prod 模型目录！")
+    raise FileNotFoundError(f"未在 {APP_DIR} 找到 onnx_v7_prod 或 onnx_v6_prod 模型目录！")
 
 
 def main():

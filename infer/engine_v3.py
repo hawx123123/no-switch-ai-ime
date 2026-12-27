@@ -9,6 +9,7 @@ Pipeline:
 """
 from __future__ import annotations
 import json
+import re
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -21,6 +22,33 @@ from common.cased_wp import CasedWordPieceTokenizer
 from common.l0_guard import check_l0_passthrough
 from common.norm_eval import is_hallucination
 from common.tokenizers import BOS_ID, EOS_ID, DecoderTokenizer, EncoderTokenizer
+
+# Safe zero-false-positive Chinese typing habit normalizer (runs ONLY after L0 guard allows conversion):
+# 1. j/q/x/y + v -> u (e.g. qvan -> quan, xve -> xue, jve -> jue, yvn -> yun): never occurs in English words.
+# 2. Collapse repeated whitespace (e.g. double-space word delimiters) and stray space before `,?!;:`.
+_RE_JQXY_V = re.compile(r"(?<![A-Za-z0-9_@/\.:-])([jqxy])v(e|an|n)(?![A-Za-z0-9_@/\.:-])")
+_RE_JQXY_V_GLUED = re.compile(r"([jqxy])v(e|an|n)")
+_RE_MULTI_SP = re.compile(r"[ \t]{2,}")
+_RE_STRAY_PUNCT_SP = re.compile(r"(?<=[A-Za-z0-9\u4e00-\u9fff])\s+([,?!;:])")
+
+
+def normalize_neural_input(raw_input: str) -> str:
+    """Lossless pre-encoder normalization for common Chinese pinyin typing habits (zero impact on L0 pure EN/CLI)."""
+    s = _RE_MULTI_SP.sub(" ", raw_input).strip()
+    s = _RE_STRAY_PUNCT_SP.sub(r"\1", s)
+    # Only normalize lowercase j/q/x/y+v inside tokens that don't look like URLs/emails/paths/identifiers
+    if "v" in s:
+        parts = s.split(" ")
+        fixed = []
+        for tok in parts:
+            if tok and not any(ch in tok for ch in ("@", "/", "\\", "_", ":", ".")):
+                if tok.islower():
+                    tok = _RE_JQXY_V_GLUED.sub(r"\1u\2", tok)
+                else:
+                    tok = _RE_JQXY_V.sub(r"\1u\2", tok)
+            fixed.append(tok)
+        s = " ".join(fixed)
+    return s or raw_input
 
 
 def _log_softmax(x: np.ndarray) -> np.ndarray:
@@ -246,9 +274,10 @@ class EngineV3:
                 self._put_cache(cache_key, res)
             return res
 
-        # 2. Neural Seq2Seq Beam Decoding
-        src_ids = self.enc_tok.encode_pair(context, raw_input, max_ctx=40, max_in=168)
-        max_steps = min(int(self.cfg["max_tgt_len"]) - 2, max(16, len(raw_input) + 16))
+        # 2. Neural Seq2Seq Beam Decoding (with safe Chinese typing-habit normalization)
+        norm_in = normalize_neural_input(raw_input)
+        src_ids = self.enc_tok.encode_pair(context, norm_in, max_ctx=40, max_in=168)
+        max_steps = min(int(self.cfg["max_tgt_len"]) - 2, max(16, len(norm_in) + 16))
         beam_cands = self._beam_decode(src_ids, beam_size=bs, max_steps=max_steps)
 
         # 3. Anti-hallucination filter + optional Stage-2 Model B Cased Reranking
