@@ -58,13 +58,24 @@ def _log_softmax(x: np.ndarray) -> np.ndarray:
 
 
 class EngineV3:
-    def __init__(self, onnx_dir: str | Path, num_threads: int = 4, beam_size: int = 5, cache_size: int = 2048):
+    def __init__(
+        self,
+        onnx_dir: str | Path,
+        num_threads: int = 4,
+        beam_size: int = 5,
+        cache_size: int = 2048,
+        rime_engine=None,
+        rime_pure_zh_bonus: float = 3.5,
+    ):
         self.onnx_dir = Path(onnx_dir)
         self.cfg = json.loads((self.onnx_dir / "model_config.json").read_text(encoding="utf-8"))
         self.enc_tok = EncoderTokenizer.load(self.onnx_dir / "encoder_vocab.json")
         self.dec_tok = DecoderTokenizer.load(self.onnx_dir)
         self.beam_size = beam_size
         self.cache_size = cache_size
+        self.rime_engine = rime_engine
+        self.rime_pure_zh_bonus = float(rime_pure_zh_bonus)
+        self.max_src_len = int(self.cfg.get("max_src_len", 256))
         self._cache: OrderedDict[Tuple[str, str, int], Dict[str, object]] = OrderedDict()
 
         so = ort.SessionOptions()
@@ -105,7 +116,44 @@ class EngineV3:
     def warmup(self) -> None:
         self.predict("nihao", context="", beam_size=1, use_cache=False)
 
+    def _score_candidate_with_mem(
+        self,
+        cross_k_1: np.ndarray,
+        cross_v_1: np.ndarray,
+        mask_arr: np.ndarray,
+        cand_text: str,
+    ) -> float:
+        """Fast 2-layer decoder log-prob scoring reusing already-computed encoder memory (zero extra encoder cost!)."""
+        tgt_ids = self.dec_tok.encode(cand_text, add_bos=True, add_eos=True)
+        L, H, Dh = self.dec_layers, self.n_heads, self.head_dim
+        pk = np.zeros((L, 1, H, 0, Dh), dtype=np.float32)
+        pv = np.zeros((L, 1, H, 0, Dh), dtype=np.float32)
+        tot_lp = 0.0
+        max_t = min(len(tgt_ids) - 1, int(self.cfg["max_tgt_len"]) - 2)
+        for step in range(max_t):
+            tid = np.array([[tgt_ids[step]]], dtype=np.int64)
+            pos = np.array([step], dtype=np.int64)
+            logits, pk, pv = self.dec_sess.run(
+                None,
+                {
+                    "tgt_id": tid,
+                    "step_pos": pos,
+                    "src_mask": mask_arr,
+                    "cross_k": cross_k_1,
+                    "cross_v": cross_v_1,
+                    "past_k": pk,
+                    "past_v": pv,
+                },
+            )
+            lps = _log_softmax(logits)[0]
+            tot_lp += float(lps[tgt_ids[step + 1]])
+        return tot_lp / (((5.0 + (max_t + 1)) / 6.0) ** 0.6)
+
     def _beam_decode(self, src_ids: List[int], beam_size: int, max_steps: int) -> List[Tuple[str, float]]:
+        out, _, _, _ = self._beam_decode_with_mem(src_ids, beam_size, max_steps)
+        return out
+
+    def _beam_decode_with_mem(self, src_ids: List[int], beam_size: int, max_steps: int):
         S = len(src_ids)
         src_arr = np.array([src_ids], dtype=np.int64)
         mask_arr = np.ones((1, S), dtype=np.float32)
@@ -241,7 +289,7 @@ class EngineV3:
             if txt and txt not in seen:
                 seen.add(txt)
                 out.append((txt, sc))
-        return out
+        return out, cross_k_1, cross_v_1, mask_arr
 
     def predict(
         self,
@@ -274,11 +322,48 @@ class EngineV3:
                 self._put_cache(cache_key, res)
             return res
 
-        # 2. Neural Seq2Seq Beam Decoding (with safe Chinese typing-habit normalization)
+        # 2. Neural Seq2Seq Beam Decoding (with safe Chinese typing-habit normalization + optional v8 Rime draft)
         norm_in = normalize_neural_input(raw_input)
-        src_ids = self.enc_tok.encode_pair(context, norm_in, max_ctx=40, max_in=168)
+        rime_draft = ""
+        is_clean_pure_zh = False
+        if self.rime_engine is not None and self.max_src_len >= 384:
+            if hasattr(self.rime_engine, "generate_draft_info"):
+                rime_draft, is_clean_pure_zh = self.rime_engine.generate_draft_info(norm_in)
+            else:
+                rime_draft = self.rime_engine.generate_draft(norm_in)
+        max_in = 200 if self.max_src_len >= 384 else 168
+        max_dr = 120 if self.max_src_len >= 384 else 0
+        src_ids = self.enc_tok.encode_pair(
+            context, norm_in, max_ctx=40, max_in=max_in, draft=rime_draft, max_draft=max_dr
+        )
+        if len(src_ids) > self.max_src_len:
+            src_ids = src_ids[: self.max_src_len - 1] + [EOS_ID]
         max_steps = min(int(self.cfg["max_tgt_len"]) - 2, max(16, len(norm_in) + 16))
-        beam_cands = self._beam_decode(src_ids, beam_size=bs, max_steps=max_steps)
+        beam_cands, cross_k_1, cross_v_1, mask_arr = self._beam_decode_with_mem(src_ids, beam_size=bs, max_steps=max_steps)
+
+        # 2.5 Clean Pure-ZH Rime Synergy: reuse encoder memory (~6ms) to co-score Rime's billion-char draft
+        #     when input is 100% valid Mandarin pinyin without explicit context, and always retain in Top-5!
+        rime_clean = ""
+        if is_clean_pure_zh and rime_draft:
+            rime_clean = (
+                rime_draft.replace(", ", "，")
+                .replace(",", "，")
+                .replace(". ", "。")
+                .replace("?", "？")
+                .replace("!", "！")
+            )
+            if not is_hallucination(raw_input, rime_clean):
+                if (not context) and self.rime_pure_zh_bonus > 0.0:
+                    existing = {t: lp for t, lp in beam_cands}
+                    if rime_clean in existing:
+                        r_sc = existing[rime_clean] + self.rime_pure_zh_bonus
+                    else:
+                        r_sc = self._score_candidate_with_mem(cross_k_1, cross_v_1, mask_arr, rime_clean) + self.rime_pure_zh_bonus
+                    existing[rime_clean] = max(existing.get(rime_clean, -1e9), r_sc)
+                    beam_cands = sorted(existing.items(), key=lambda kv: kv[1], reverse=True)
+                elif all(t != rime_clean for t, _ in beam_cands):
+                    min_lp = min((lp for _, lp in beam_cands), default=-5.0) - 0.1
+                    beam_cands.append((rime_clean, min_lp))
 
         # 3. Anti-hallucination filter + optional Stage-2 Model B Cased Reranking
         filtered: List[Tuple[str, float]] = []

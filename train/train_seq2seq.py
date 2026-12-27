@@ -26,20 +26,36 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from common.norm_eval import is_soft_match
-from common.tokenizers import BOS_ID, EOS_ID, PAD_ID, DecoderTokenizer, EncoderTokenizer
+from common.tokenizers import BOS_ID, CTX_ID, EOS_ID, PAD_ID, SEP_ID, DecoderTokenizer, EncoderTokenizer
 from train.model_seq2seq import Seq2SeqConfig, Seq2SeqIME
 
 
 class PreEncodedDataset(Dataset):
-    """Stores pre-encoded variable-length int32 arrays in flat numpy buffers (4.6M samples ≈ ~1.8GB RAM, 4x less than Python lists!)."""
+    """Stores pre-encoded variable-length int32 arrays in flat numpy buffers.
+    Supports optional Rime lattice `draft` field with dynamic per-epoch `draft_dropout`!"""
 
-    def __init__(self, jsonl_path: Path, enc_tok: EncoderTokenizer, dec_tok: DecoderTokenizer, max_samples: int = 0):
+    def __init__(
+        self,
+        jsonl_path: Path,
+        enc_tok: EncoderTokenizer,
+        dec_tok: DecoderTokenizer,
+        max_samples: int = 0,
+        max_src_len: int = 256,
+        draft_dropout: float = 0.0,
+    ):
         from array import array
         src_flat = array("I")
+        dr_flat = array("I")
         tgt_flat = array("I")
         src_off = array("Q", [0])
+        dr_off = array("Q", [0])
         tgt_off = array("Q", [0])
         lengths = array("H")
+
+        max_in = 200 if max_src_len >= 384 else 168
+        max_dr = 120 if max_src_len >= 384 else 0
+        src_limit = max_src_len - 4
+        has_draft_cnt = 0
 
         t0 = time.perf_counter()
         with jsonl_path.open("r", encoding="utf-8") as f:
@@ -47,28 +63,53 @@ class PreEncodedDataset(Dataset):
                 if max_samples > 0 and idx >= max_samples:
                     break
                 obj = json.loads(line)
-                s_ids = enc_tok.encode_pair(obj.get("context", ""), obj["input"], max_ctx=40, max_in=168)
+                # Base prefix WITHOUT trailing EOS: [CTX] ctx [SEP] inp
+                base_ids = enc_tok.encode_pair(obj.get("context", ""), obj["input"], max_ctx=40, max_in=max_in)[:-1]
+                draft_str = (obj.get("draft") or "") if max_dr > 0 else ""
+                d_ids = enc_tok._encode_str(draft_str[:max_dr]) if draft_str else []
+                # Total src len if draft included: base + [SEP] + d_ids + [EOS]
+                tot_s = len(base_ids) + (1 + len(d_ids) if d_ids else 0) + 1
+                if tot_s > src_limit and d_ids:
+                    keep_d = max(0, src_limit - len(base_ids) - 2)
+                    d_ids = d_ids[:keep_d]
+                    tot_s = len(base_ids) + (1 + len(d_ids) if d_ids else 0) + 1
                 t_ids = dec_tok.encode(obj["target"], add_bos=True, add_eos=True)
-                if len(s_ids) > 250 or len(t_ids) > 188 or len(t_ids) < 3:
+                if tot_s > src_limit or len(t_ids) > 188 or len(t_ids) < 3:
                     continue
-                src_flat.extend(s_ids)
+                if d_ids:
+                    has_draft_cnt += 1
+                src_flat.extend(base_ids)
+                dr_flat.extend(d_ids)
                 tgt_flat.extend(t_ids)
                 src_off.append(len(src_flat))
+                dr_off.append(len(dr_flat))
                 tgt_off.append(len(tgt_flat))
-                lengths.append(len(s_ids) + len(t_ids))
+                lengths.append(tot_s + len(t_ids))
         self.src_flat = np.frombuffer(src_flat, dtype=np.uint32).astype(np.int32, copy=False)
+        self.dr_flat = np.frombuffer(dr_flat, dtype=np.uint32).astype(np.int32, copy=False)
         self.tgt_flat = np.frombuffer(tgt_flat, dtype=np.uint32).astype(np.int32, copy=False)
         self.src_off = np.frombuffer(src_off, dtype=np.uint64)
+        self.dr_off = np.frombuffer(dr_off, dtype=np.uint64)
         self.tgt_off = np.frombuffer(tgt_off, dtype=np.uint64)
         self.lengths = np.frombuffer(lengths, dtype=np.uint16)
+        self.draft_dropout = float(draft_dropout)
         self.n = len(self.lengths)
-        print(f"[Data] Loaded {self.n:,} pairs (flat int32) from {jsonl_path.name} in {time.perf_counter()-t0:.1f}s", flush=True)
+        print(
+            f"[Data] Loaded {self.n:,} pairs (with_draft={has_draft_cnt:,}, dr_drop={self.draft_dropout:.2f}, max_src={max_src_len}) "
+            f"from {jsonl_path.name} in {time.perf_counter()-t0:.1f}s",
+            flush=True,
+        )
 
     def __len__(self) -> int:
         return self.n
 
     def __getitem__(self, idx: int) -> Tuple[List[int], List[int]]:
         s = self.src_flat[self.src_off[idx] : self.src_off[idx + 1]].tolist()
+        d0, d1 = int(self.dr_off[idx]), int(self.dr_off[idx + 1])
+        if d1 > d0 and (self.draft_dropout <= 0.0 or float(np.random.random()) >= self.draft_dropout):
+            s.append(SEP_ID)
+            s.extend(self.dr_flat[d0:d1].tolist())
+        s.append(EOS_ID)
         t = self.tgt_flat[self.tgt_off[idx] : self.tgt_off[idx + 1]].tolist()
         return s, t
 
@@ -218,6 +259,8 @@ def main():
     ap.add_argument("--label-smoothing", type=float, default=0.02)
     ap.add_argument("--enc-layers", type=int, default=6)
     ap.add_argument("--dec-layers", type=int, default=4)
+    ap.add_argument("--max-src-len", type=int, default=256)
+    ap.add_argument("--draft-dropout", type=float, default=0.0, help="Prob to drop Rime draft per-sample during training")
     ap.add_argument("--max-train", type=int, default=0, help="0 = use all rows in train.jsonl")
     ap.add_argument("--max-val", type=int, default=10000)
     ap.add_argument("--eval-every", type=int, default=2000)
@@ -238,8 +281,14 @@ def main():
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
     print(f"[Train] Device={device}, AMP={use_amp} ({amp_dtype}), enc_vocab={enc_tok.vocab_size}, dec_vocab={dec_tok.vocab_size}")
 
-    train_ds = PreEncodedDataset(data_dir / "train.jsonl", enc_tok, dec_tok, max_samples=args.max_train)
-    val_ds = PreEncodedDataset(data_dir / "inner_val.jsonl", enc_tok, dec_tok, max_samples=args.max_val)
+    train_ds = PreEncodedDataset(
+        data_dir / "train.jsonl", enc_tok, dec_tok,
+        max_samples=args.max_train, max_src_len=args.max_src_len, draft_dropout=args.draft_dropout,
+    )
+    val_ds = PreEncodedDataset(
+        data_dir / "inner_val.jsonl", enc_tok, dec_tok,
+        max_samples=args.max_val, max_src_len=args.max_src_len, draft_dropout=0.0,
+    )
 
     train_sampler = LengthBucketBatchSampler(train_ds.lengths, batch_size=args.batch_size, max_tokens=args.max_tokens, seed=42)
     train_loader = DataLoader(
@@ -267,14 +316,25 @@ def main():
         enc_layers=args.enc_layers,
         dec_layers=args.dec_layers,
         dropout=args.dropout,
+        max_src_len=args.max_src_len,
     )
     model = Seq2SeqIME(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[Train] Model A params = {n_params:,} ({n_params/1e6:.2f}M)")
+    print(f"[Train] Model A params = {n_params:,} ({n_params/1e6:.2f}M), max_src_len={cfg.max_src_len}")
 
     if args.resume and Path(args.resume).exists():
         ck = torch.load(args.resume, map_location=device)
-        model.load_state_dict(ck["model_state"])
+        st = dict(ck["model_state"])
+        old_pos = st.get("enc_pos.weight")
+        if old_pos is not None and old_pos.shape[0] < cfg.max_src_len:
+            new_pos = model.enc_pos.weight.detach().clone()
+            old_n = old_pos.shape[0]
+            new_pos[:old_n] = old_pos.to(new_pos.device, dtype=new_pos.dtype)
+            # Smooth tail extension from last learned position + tiny noise
+            new_pos[old_n:] = old_pos[-1:].to(new_pos.device, dtype=new_pos.dtype) + torch.randn_like(new_pos[old_n:]) * 0.01
+            st["enc_pos.weight"] = new_pos
+            print(f"[Train] Expanded enc_pos.weight cleanly: {old_n} -> {cfg.max_src_len}", flush=True)
+        model.load_state_dict(st)
         print(f"[Train] Resumed weights from {args.resume}")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.98), weight_decay=0.01)

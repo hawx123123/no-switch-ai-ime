@@ -89,7 +89,15 @@ class EncoderTokenizer:
                     ids.append(byte_off + b)
         return ids
 
-    def encode_pair(self, context: str, raw_input: str, max_ctx: int = 40, max_in: int = 168) -> List[int]:
+    def encode_pair(
+        self,
+        context: str,
+        raw_input: str,
+        max_ctx: int = 40,
+        max_in: int = 168,
+        draft: str = "",
+        max_draft: int = 120,
+    ) -> List[int]:
         ctx = (context or "")[-max_ctx:]
         inp = (raw_input or "")[:max_in]
         ids = [CTX_ID]
@@ -97,6 +105,10 @@ class EncoderTokenizer:
             ids.extend(self._encode_str(ctx))
         ids.append(SEP_ID)
         ids.extend(self._encode_str(inp))
+        if draft:
+            dr = draft[:max_draft]
+            ids.append(SEP_ID)
+            ids.extend(self._encode_str(dr))
         ids.append(EOS_ID)
         return ids
 

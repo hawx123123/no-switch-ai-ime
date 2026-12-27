@@ -56,6 +56,10 @@ from common.settings_store import SettingsStore
 from common.user_dict import UserLexicon
 from common.user_freq import UserFreqStore
 from infer.engine_v3 import EngineV3
+try:
+    from common.rime_octagram import RimeOctagramEngine
+except Exception:
+    RimeOctagramEngine = None  # type: ignore
 
 jieba.setLogLevel(20)
 
@@ -708,7 +712,7 @@ class LiveOverlayIME:
         self._fg_lang_id: int = 0x0409
         self._fg_cn_ime_active: bool = False
 
-        self.root.title("AI 无切换中英混输 v7.0（v7 简拼+错拼+82.5%纯中文 · 游戏静默锁 · 单空格直上屏）")
+        self.root.title("AI 无切换中英混输 v8.0-Synergy（45M+Rime百亿字词图 · 纯CPU零显存 · 游戏静默锁）")
         self.root.geometry("720x525")
         self.root.configure(bg=BG_APP)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -750,7 +754,7 @@ class LiveOverlayIME:
         # Header + Tab Switcher
         hdr = tk.Frame(outer, bg=BG_APP)
         hdr.pack(fill="x", pady=(0, 8))
-        tk.Label(hdr, text="AI 无切换中英混输 · v7.0", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
+        tk.Label(hdr, text="AI 无切换中英混输 · v8.0-Synergy", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
 
         tab_bar = tk.Frame(hdr, bg=BG_PANEL, padx=3, pady=3, highlightbackground=BORDER_CARD, highlightthickness=1)
         tab_bar.pack(side="right")
@@ -1289,10 +1293,12 @@ class LiveOverlayIME:
         def _w():
             t0 = time.perf_counter()
             jieba.initialize()
-            eng = EngineV3(self.onnx_dir, num_threads=4, beam_size=14)
+            rime = _locate_rime_engine()
+            eng = EngineV3(self.onnx_dir, num_threads=4, beam_size=14, rime_engine=rime, rime_pure_zh_bonus=3.5)
             eng.predict("bupian", context="", beam_size=14, use_cache=False)
             ms = (time.perf_counter() - t0) * 1000
             self.engine = eng
+            self._rime_engine = rime
             self.ev_queue.put(("ENGINE_READY", ms))
         threading.Thread(target=_w, daemon=True).start()
 
@@ -1973,11 +1979,29 @@ class LiveOverlayIME:
 
 
 def _locate_onnx_dir() -> Path:
-    for d in ("onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod", "onnx_v4_prod", "onnx_v3_prod"):
+    for d in ("onnx_v8_prod", "onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod", "onnx_v4_prod", "onnx_v3_prod"):
         p = APP_DIR / d
         if (p / "model_a_encoder_int8.onnx").exists() or (p / "model_a_encoder.onnx").exists():
             return p
-    raise FileNotFoundError(f"未在 {APP_DIR} 找到 onnx_v7_prod 或 onnx_v6_prod 模型目录！")
+    raise FileNotFoundError(f"未在 {APP_DIR} 找到 onnx_v8_prod / onnx_v7_prod / onnx_v6_prod 模型目录！")
+
+
+def _locate_rime_engine():
+    """Auto-detect optional Rime Wanxiang + Octagram pack (`rime_pack/` beside EXE or dev `raw_cache/rime_lmdg/`).
+    Seamlessly returns None (pure 45M lightweight fallback) if the optional Rime pack is absent."""
+    if RimeOctagramEngine is None:
+        return None
+    candidates = [
+        (APP_DIR / "rime_pack" / "rime.dll", APP_DIR / "rime_pack" / "wanxiang_ws"),
+        (APP_DIR / "raw_cache" / "rime_lmdg" / "librime_bin" / "dist" / "lib" / "rime.dll", APP_DIR / "raw_cache" / "rime_lmdg" / "wanxiang_ws"),
+    ]
+    for dll, ws in candidates:
+        if dll.exists() and (ws / "build" / "wanxiang.table.bin").exists() and (ws / "wanxiang-lts-zh-hans.gram").exists():
+            try:
+                return RimeOctagramEngine(dll, ws, schema_id="wx_clean", min_log_level=2)
+            except Exception:
+                return None
+    return None
 
 
 def main():
@@ -1999,7 +2023,8 @@ def main():
 
         ud = UserLexicon(APP_DIR / "user_dict.json")
         ep = EnglishWordPredictor(top_n=20000)
-        eng = EngineV3(onnx_dir, num_threads=4, beam_size=14)
+        rime = _locate_rime_engine()
+        eng = EngineV3(onnx_dir, num_threads=4, beam_size=14, rime_engine=rime, rime_pure_zh_bonus=3.5)
         r1 = eng.predict("bupian", context="", beam_size=14, use_cache=False)
         r2 = eng.predict("e", context="", beam_size=6, use_cache=False)
         r3 = eng.predict("jintian xiawu qu Starb", context="", beam_size=6, use_cache=False)
@@ -2008,6 +2033,10 @@ def main():
         assert "不偏" in r1["candidates"] and "不骗" in r1["candidates"], r1
         assert r2["route"] == "L0_EN_LOCK" and r2["candidates"][0] == "e", r2
         assert any("Starbucks" in x for x in full_en + word_en), (full_en, word_en)
+        if rime is not None:
+            r4 = eng.predict("womingtianzaoshangfeixianchuchai", context="", beam_size=4, use_cache=False)
+            assert "西安" in r4["pred"], f"Expected Rime Synergy to nail 西安, got {r4}"
+            rime.close()
 
         def _dummy_cb(nCode, wParam, lParam):
             return user32.CallNextHookEx(None, nCode, wParam, lParam)
