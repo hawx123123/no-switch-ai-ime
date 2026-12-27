@@ -7,7 +7,18 @@ param(
 $ErrorActionPreference = "Stop"
 $BridgeDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AppRoot = Split-Path -Parent $BridgeDir
-$RimeUserDir = Join-Path $env:APPDATA "Rime"
+
+function Get-RimeUserDir {
+    try {
+        $reg = Get-ItemProperty -Path "HKCU:\Software\Rime\Weasel" -ErrorAction SilentlyContinue
+        if ($reg -and $reg.RimeUserDir -and $reg.RimeUserDir.Trim() -ne "") {
+            return $reg.RimeUserDir.Trim()
+        }
+    } catch {}
+    return (Join-Path $env:APPDATA "Rime")
+}
+
+$RimeUserDir = Get-RimeUserDir
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
@@ -50,8 +61,10 @@ if (-not $Deployer -and -not $SkipWeaselInstall) {
         Write-Host "      ★ 重要提示：小狼毫安装向导里只会显示官方自带方案，看不到「流韵混输」是正常的！" -ForegroundColor Yellow
         Write-Host "      ★ 请直接一路点「我接受」→「安装」→「完成」（无需勾选任何官方方案）；" -ForegroundColor Yellow
         Write-Host "      ★ 安装完如果弹出「输入法设定」，直接点关闭即可，下一步本脚本会自动部署「流韵混输」！`n" -ForegroundColor Yellow
-        Start-Process -FilePath $BundledInstaller.FullName -Wait
+        $proc = Start-Process -FilePath $BundledInstaller.FullName -PassThru
+        if ($proc) { $proc.WaitForExit() }
         Start-Sleep -Seconds 2
+        $RimeUserDir = Get-RimeUserDir
         $Deployer = Find-WeaselDeployer
         if ($Deployer) {
             Write-Host "      小狼毫外壳安装成功: $Deployer" -ForegroundColor Green
