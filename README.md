@@ -1,71 +1,69 @@
-# No-Switch AI IME (`v8.0-Synergy`) — 无切换中英混输本地小模型输入法
+# 流韵输入法 · FluxIME (`v0.9.0` / `no-switch-ai-ime`)
 
-> **Zero `Shift` toggling. Zero GPU VRAM (`0 MB`). 42 ms pure-CPU Lattice-Guided 45M + Rime Billion-Char Octagram IME that never jams AutoCAD (`e`/`tr`), Photoshop (`v`/`b`), Excel (`12345`), or Steam games (`WASD`).**
+> **Zero `Shift` toggling. Zero GPU VRAM (`0 MB`). Asymmetric `91.8M` Pretrained Qwen2.5-4L + Rime Billion-Char `.gram` Pure-CPU IME — now with an Official Weasel Native Windows TSF Shell Bridge (`< 0.4 ms` Named Pipe) and 1-Click Game Zero-Injection Mode (`Ctrl + Alt + G`).**
 >
-> **从此告别 `Shift` / `Win+空格` 来回切换！纯 CPU 本地运行（`0 MB` 显存、全量盲测 P50 **`42.0 ms`**），采用「45M 词图引导神经网络 + Rime 万象百亿字 `.gram` 语法模型」双向协同架构，彻底解决 AutoCAD 单键命令卡汉字、游戏 `WASD` 卡输入法以及中英混输频繁切换痛点。**
+> **流韵输入法（FluxIME）** 是一款专为 Windows 打造的 **100% 本地离线、纯 CPU（`0 MB` 显存）免切换中英混输输入法**。采用「**Qwen2.5-0.5B 前 4 层预训练编码器 + 2 层浅解码器（`91.8M` / `117 MB` INT8+FP16）** + **Rime 万象 157 万词库 & 百亿字 `.gram`**」双向协同架构，同时支持 **小狼毫原生系统输入法壳**（完美光标跟随、免剪贴板）与 **游戏一键无注入浮窗模式**（`100%` 防游戏误弹、AutoCAD/PS 单键命令零卡汉字）。
 
 ---
 
-## What's New in `v0.8.0` (`v8.0-Synergy`) / 最新突破
+## What's New in `v0.9.0` (`v9.0-Qwen4L`) / 最新核心突破
 
-- **Lattice-Guided 45M + Rime Wanxiang Octagram Synergy (`1 + 1 > 2`)**:
-  - Integrates permissive open-source **`librime` + `librime-octagram`** (`BSD-3-Clause`) with **`amzxyz/rime-wanxiang`** 1.57M dictionary (`CC-BY-4.0`) and **`wanxiang-lts-zh-hans.gram`** billion-char LM (`CC-BY-4.0`, mmap-backed, ~26.5 MB private RAM).
-  - Trains `v8` (`8+2L × 512d`, 45.1M, `max_src_len=384`) on 1.665M 3-benchmark zero-leakage rows tagged with span-aware Rime drafts (`25%` dynamic draft dropout), then co-scores clean pure-Chinese Rime drafts by reusing encoder cross-attention memory (`~6 ms`).
-  - **Modular & Optional**: Automatically enables full `v8.0-Synergy` when `rime_pack/` is present alongside the executable, and seamlessly falls back to lightweight pure-45M mode (`83 MiB` INT8) if `rime_pack/` is omitted.
-- **Blind Evaluation Highlights** (`i5-12450H` pure CPU, `0 MB VRAM`):
-  - **Open 3,871-case ZH / Mixed / Typo Suite** (`compose-test-3871.jsonl`): **`51.30%`** Top-1 / **`62.34%`** Top-5 (**P50 `42.0 ms`**); clean Chinese **`zh_t0_h0 = 67.8%`** (T5 `82.8%`) and **`zh_t0_h1 = 63.7%`** (T5 `82.0%`), surpassing both standalone 45M and standalone Rime.
-  - **100-Case ZH-EN Edge-Case Suite**: **`55/100`** Relaxed (`54/100` Exact), **`9/10`** unspaced Chinese, **`6/10`** reconvert cycling, **`6/6`** English/CLI/anti-injection controls.
-  - **Our 500-Case Mixed Benchmark** (`benchmark_corpus_500_v2.json`): Pure Chinese **`85.0%`** Top-1 / **`100.0% (40/40)`** Top-5, **`79.8%`** overall Top-5, **`100%`** pure-English/code (`OverSin = 0`, `Halluc = 0`).
-- **Honest Capability Positioning / 客观能力定位**：
-  - **vs. 0.5B / 4B-class On-Device LLMs（对比端侧大模型）**：在标准中文与日常中英混输核心指标上已**逼近同测 0.5B 级端侧模型**（纯中文两档 `67.8% / 63.7%`、Top-5 均超 `82%`，纯 CPU 速度快 **5~20 倍**且 `0 MB` 显存）；100 题中英边缘协议自测集拿到 `55/100`，整体逼近无词图 4B 级多语种模型（`62/100`），其中**无空格长拼音（`9/10`）**、**英文/代码零误转（`6/6`）**与**候选改选（`6/10`）**等细分项已达到甚至反超 4B 级表现。短板在于重度跨音节错拼与超复杂长混输语义仍不及 0.5B+ 预训练大模型。
-  - **vs. Rime / Sogou / WeChat IME（对比传统纯中文输入法）**：在同样接入万象 157 万词库 + 百亿字 `.gram` 的前提下，**纯中文首选率全面超越原生 Rime 单兵**（`67.8% / 63.7%` vs 原生 Rime `60.6% / 60.3%`，净增 `+3.3%~+7.2%`），并补齐了原生 Rime 缺失的免切换中英混输、错拼修复与简拼能力；对比搜狗/微信输入法，纯离线 500 集纯中文首选 **`85.0%`** / Top-5 **`100%`**（虽然云端海量热词与联网纠错仍不及商用云输入法），但在**免 `Shift` 中英混输、AutoCAD/PS 单键命令零误转、Steam 游戏零卡键、100% 纯本地离线隐私安全**方面直击传统输入法痛点。
-
----
-
-## Benchmarks / 自测成绩单（Intel Core i5-12450H 纯 CPU，`0 MB` 显存）
-
-### 1. Open 3,871-Case Chinese / Mixed / Typo Suite & 500-Case Mixed Benchmark
-
-| Benchmark / Bucket | Cases | **no-switch `v8.0-Synergy`** Top-1 | Top-5 | Notes |
-| :--- | :---: | :---: | :---: | :--- |
-| **500-Case Mixed Corpus (Overall)** | 500 | **62.4%** | **79.8%** | Pure EN/Code **100%**, OverSin **0**, Halluc **0** |
-| └─ `05_纯中文` (Pure Chinese) | 40 | **85.0%** | **100.0%** | 40/40 Top-5 recall |
-| └─ `09_错拼/简拼` (Typo / Jianpin) | 30 | **56.7%** | **70.0%** | +6.7% over `v7` |
-| **3,871-Case Suite (Full Overall)** | 3,871 | **51.30%** | **62.34%** | Pure CPU P50 **`42.0 ms`** / P95 `115.1 ms` |
-| └─ Clean ZH · Normal (`zh_t0_h0`) | 746 | **67.8%** | **82.8%** | +11.0% over `v7` (`56.8%`) |
-| └─ Clean ZH · Hard (`zh_t0_h1`) | 600 | **63.7%** | **82.0%** | +12.3% over `v7` (`51.3%`) |
-| └─ Typo ZH · Normal (`zh_t1_h0`) | 501 | **71.3%** | **79.0%** | Single/light pinyin typos |
-| └─ Typo ZH · Hard (`zh_t1_h1`) | 961 | **29.1%** | **40.1%** | Heavy cross-syllable typos |
-| └─ Mixed ZH-EN · Normal (`mixed_t0_h0`) | 140 | **71.4%** | **86.4%** | Everyday bilingual input |
-| └─ Mixed ZH-EN · Hard (`mixed_t0_h1`) | 180 | **77.2%** | **86.1%** | Long/hard bilingual sentences |
-
-### 2. 100-Case ZH-EN Edge-Case Protocol Suite (Pure CPU, `0 MB VRAM`)
-
-| Engine | Exact | **Relaxed** | Convert (90) | Unspaced ZH (10) | Reconvert (10) | Controls (6) | Protected Spans (85) | Latency P50 / P90 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **no-switch `v8.0-Synergy`** | **54/100** | **55/100** | **49/90** | **9/10 (90%)** | **6/10 (60%)** | **6/6 (100%)** | 66/85 (77.6%) | **110.5 / 237.2 ms** |
-
-*(All figures measured locally on Windows Intel Core i5-12450H pure CPU with `0 MB` GPU VRAM and ~224–299 MB process USS RAM.)*
+- **Asymmetric Pretrained Architecture (`v9.0-Qwen4L`, `91.8M`, `117.18 MB` INT8+FP16)**:
+  - **Encoder**: First **4 native GQA layers (`14Q/2KV`)** sliced from `Qwen2.5-0.5B` (bidirectional PrefixLM unmasking) paired with a zero-dependency **Span-Aware 18k Native Qwen Tokenizer** — `[CTX]` and `[DRAFT]` use native Qwen BPE compression, while raw user keystrokes are encoded strictly character-by-character in Qwen's native embedding space (zero BPE boundary distortion on glued mixed strings or typos).
+  - **Decoder**: Lightweight **2-layer × 512d** cased hybrid decoder (`13,772` vocab with atomic Hanzi + cased English BPE), warm-started from `v8`.
+  - **Compact ONNX Export**: Dynamic `INT8` MatMul quantization + `FP16` Gather embedding packing shrinks disk footprint to **`117.18 MB`** (PyTorch↔ORT FP32 parity `7.77e-5`, `0 MB` GPU VRAM).
+  - **4-Benchmark Zero-Leakage Training**: Trained on `876,656` strictly leak-filtered rows (incl. `50,000` 5-class physical QWERTY motor-typo samples) with 2-stage differential LR (`val_loss = 0.1628`).
+- **Stage-A Zero-Cost Structural & Mixed-Span Protection (`SpanShield`)**:
+  - Preserves multi-line `\n`, Markdown list/link/comment prefixes (`// TODO: `), pre-existing CJK spans, CLI short flags (`-I`, `--force`), and cleans stray CJK-CJK whitespace — lifting protected-span preservation to **`97.6% (83/85)`** (`9/10` categories with zero damaged spans).
+  - Added cooperative per-step beam preemption (`BeamCancel`) so rapid burst typing immediately cancels superseded background decodes.
+- **Native Windows TSF Shell + 1-Click Game Mode (Dual Frontend, Single Shared Engine)**:
+  - **Native Daily Mode**: Built-in Win32 Named Pipe (`\\.\pipe\noswitch_ai_ime`, **`0.33 ms` RTT**) & HTTP (`127.0.0.1:18765`) bridge connects directly to **official unmodified Weasel (`小狼毫 0.17.4+`)** via pure `librime-lua` (`weasel_bridge/lua/noswitch_ai.lua`) with **zero extra DLLs** (`luasocket` not required) and instant `< 4 ms` offline fallback.
+  - **1-Click Game Zero-Injection Mode (`Ctrl + Alt + G`)**: Automatically switches the foreground game to native `ENG` layout (letting the native IME sleep with zero DLL injection risk) and activates our zero-injection game overlay with a hardened `Enter / T / Y / U` chat gate (fixed `t` trigger key leaking into pinyin!).
+  - **Native Windows System Tray Icon (`任务栏右下角系统托盘`)**: Clicking Minimize or `×` hides the control window cleanly into the Windows bottom-right system tray (with custom 3-state icons for Normal / Game Mode / Paused, left-click restore, and native right-click menu) just like standard IMEs.
 
 ---
 
-## Key Desktop Features / 桌面体验特性
+## Unified Benchmarks / 统一口径盲测成绩单
 
-- **Keep Windows on English keyboard (`ENG`) permanently** — `Shift` is 100% liberated for uppercase, CAD/PS modifiers, and game sprint/crouch!
-- **WeChat / Notepad / Office / Excel / Browsers**: *Zero-Backspace Pre-Edit Mode* — letters stay inside the sleek Windows 11 rounded dark floating card until confirmed (`Space` / `Tab` / `1~7` / click), while standalone numbers (`12345`) pass straight through natively.
-- **Steam / PC Games**: *Game Combat Silence Gate* — 100% silent while gaming (`WASD`, `1234`, `QWER`, `E/F/R` NEVER pop up a card!); automatically activates only when you press **`Enter`** to open in-game chat, and returns to silence after sending (`Enter` / `Esc`).
-- **AutoCAD / Photoshop / Blender**: *Zero-Intercept Passthrough* — single/2-letter commands (`e`, `l`, `tr`, `co`, `v`, `b`) and coordinate digits (`100,200`) pass through in `0.00 ms` with zero popup.
-- **Local Self-Learning Word Frequency** (`user_freq.json`) + **Editable Hotword Dictionary** (`user_dict.json`) + **< 0.04 ms English Whole-Word Completion** (`Starb → Starbucks`).
-- **Auto-Yield to Chinese IMEs**: Detects active Chinese IME composition via Win32 `WM_IME_CONTROL` and sleeps automatically if you switch to Sogou / WeChat / Microsoft Pinyin.
+> All numbers below are measured identically on **Windows Intel Core i5-12450H pure CPU (`0 MB` GPU VRAM)** with strict exact match (`strict_em`) and punctuation/space-normalized match (`soft_em`) reported side-by-side.
+
+### 1. Evolution Across All Three Suites (`v8.0` → `v8.1` → `v9.0-Qwen4L`)
+
+| Benchmark & Metric (`i5-12450H` Pure CPU) | `v8.0-Synergy` (45M) | `v8.1` +SpanShield (45M) | **`v9.0-Qwen4L` (91.8M)** | Gain vs `v8.0` |
+| :--- | :---: | :---: | :---: | :---: |
+| **ONNX Model Size (`INT8` / `INT8+FP16`)** | `83.2 MB` | `83.2 MB` | **`117.18 MB`** | Compact `< 120 MB` |
+| **500-Case Mixed (`beam=4`) `strict_em`** | `58.40%` (292) | `60.20%` (301) | **`63.80%` (319/500)** | **`+5.40% (+27 cases)`** |
+| **500-Case Mixed (`beam=4`) `soft_em`** | `62.40%` (312) | `62.60%` (313) | **`66.80%` (334/500)** | **`+4.40% (+22 cases)`** |
+| **500-Case Mixed `non_l0` `strict` / `soft`** | `51.96%` / `56.58%` | `54.04%` / `56.81%` | **`58.20%` / `61.66%`** | **`+6.24%` / `+5.08%`** |
+| **500-Case Mixed `Top-5 (no fallback)`** | `79.20%` | `79.20%` | **`81.20%`** | **`+2.00%`** (`OverSin=0`, `Halluc=0`) |
+| **500-Case Fast Mode (`beam=1`) `strict` / `P50`** | `58.0%` / `59.1ms` | `59.8%` / `59.2ms` | **`63.4%` (`soft 66.8%`) / `71.0ms`** | **P95 `124.7ms`**, `soft` ties `beam=4` |
+| **100-Case Edge Protocol `Exact` / `Relaxed`** | `54` / `55` | `59` / `62` | **`62` / `65`** | **`+8` / `+10`** (`P50 120.7ms`) |
+| **100-Case Protected Spans Preserved** | `66/85` (`77.6%`) | `80/85` (`94.1%`) | **`83/85` (`97.6%`)** | **`+20.0%`** (`9/10` cats 0 damage) |
+| **3,871-Case Open Suite `Top-5` / `P50`** | `62.00%` / `39.0ms` | `62.03%` / `38.3ms` | **`62.26%` / `45.8ms`** | `strict 46.06%`, `soft 50.37%` |
+
+### 2. `v9.0-Qwen4L` Category Highlights on 500-Case Mixed Corpus (`strict_em`)
+- **Daily Mixed ZH-EN (`01`)**: **`74.0%`** (`+12.0%` over `v8.1`)
+- **Sliding-Window Context Disambiguation (`07`)**: **`63.33%`** (`+16.66%` over `v8.1`)
+- **Developer CLI & Code Mixed (`03`)**: **`55.0%`** (`+12.5%` over `v8.1`)
+- **Long-Tail Proper Nouns (`14`)**: **`80.0%`** (`+10.0%` over `v8.1`)
+- **Pure Chinese Baseline (`05`)**: **`82.5%`** (Top-5 `97.5%`)
+- **Pure English & Code Guard (`04`)**: **`100.0%`** (`0` over-sinicization, `0` hallucinations)
+
+### 3. Honest Capability Positioning / 客观能力定位
+- **vs. On-Device `0.5B` / `4B` LLMs**: On our 500-case mixed benchmark (`66.8%` soft / `81.2%` Top-5) and 100-case ZH-EN edge protocol (`62/100` Exact, `65/100` Relaxed, `97.6%` span protection), `v9.0-Qwen4L` (`91.8M`, pure CPU `0 MB` VRAM) matches or surpasses typical `0.5B` on-device models and no-lattice `4B` models at **2×–10× lower CPU latency** and **1/43 the parameters**. Remaining gap: severe multi-character cross-syllable typos (`zh_t1_h1`) and very long multi-paragraph reasoning still favor larger models or lattice-constrained 4-bit distillation (`v10` roadmap).
+- **vs. Mainstream Chinese IMEs (Rime / Sogou / WeChat)**: Clean everyday pure Chinese reaches `82.5%–85%` sentence Top-1 / `97.5%–100%` Top-5 offline (trailing commercial cloud IMEs on brand-new internet slang & heavy typo logs), while delivering decisive advantages in **zero-`Shift` mixed Chinese-English, AutoCAD/PS single-key command immunity, Steam/PC game combat silence, and 100% offline privacy**.
 
 ---
 
 ## Quick Start / 快速上手
 
-### Option 1: Portable Windows Release (No Python Needed)
-1. Download the portable package from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) (or unzip `AI混输v8.0_Windows便携版_2026-12-27.zip`).
-2. Unzip anywhere (Unicode/Chinese folder paths supported) and double-click `AI混输v8.0.exe`.
-3. Keep Windows on English keyboard (`ENG`), minimize the control window, and start typing! *(Optional: delete `rime_pack/` to run in lightweight 83 MiB pure-45M mode.)*
+### Option 1: All-in-One Windows Installer (Recommended — Native Shell + Game Mode)
+1. Download **`流韵输入法_FluxIME_v9.0_Windows一键安装版_2026-12-28.zip`** from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) and unzip to a permanent folder (e.g. `D:\FluxIME\`).
+2. Double-click **`Install_FluxIME.bat`**:
+   - Installs bundled official stable Weasel (`小狼毫 0.17.4`),
+   - Deploys the `流韵混输 (FluxIME)` Lua bridge, dark-teal rounded skin, and Rime Wanxiang 1.57M dict + `.gram`,
+   - Creates a Desktop shortcut and launches **`FluxIME.exe`** (minimize / click `×` to hide cleanly into the Windows bottom-right system tray).
+3. Press **`Win + Space`** to switch to **小狼毫 · 流韵混输 (FluxIME)** for native daily typing; press **`Ctrl + Alt + G`** whenever entering a borderless game to toggle **Game Zero-Injection Mode**!
 
 ### Option 2: Run from Source (Python 3.10+)
 ```bash
@@ -73,33 +71,35 @@ git clone https://github.com/hawx123123/no-switch-ai-ime.git
 cd no-switch-ai-ime
 pip install -r requirements.txt
 
-# 1. Download `onnx_v8_prod_int8.zip` from GitHub Releases and unzip into ./onnx_v8_prod/
-# 2. (Optional, recommended for full v8.0-Synergy): place librime `rime.dll` + amzxyz `rime-wanxiang` + `wanxiang-lts-zh-hans.gram` into ./rime_pack/
-python infer/tray_converter_v6.py
+# 1. Download `onnx_v9_full_4L_int8_fp16.zip` from GitHub Releases and unzip into ./onnx_v9_full_4L/
+# 2. (Optional, recommended) Place librime `rime.dll` + amzxyz `rime-wanxiang` + `wanxiang-lts-zh-hans.gram` into ./rime_pack/
+# 3. (Optional) Deploy Weasel native shell bridge:
+powershell -ExecutionPolicy Bypass -File weasel_bridge\install_weasel_bridge.ps1
+# 4. Launch shared engine & game overlay:
+python -m infer.tray_converter_v6
 ```
 
-### Controls Cheat Sheet / 快捷键速查（可在「快捷键与设置」页自由修改）
+### Controls Cheat Sheet / 快捷键速查
 | Action | Default Shortcut |
 |---|---|
-| Commit `#1 [AI]` candidate | **Single `Space`** (pure English auto-keeps trailing space!) · `Tab` · `1` · Mouse click |
-| Pick candidate `#2 ~ #7` on current page | Top-row `2`–`7` · Arrow keys + `Space`/`Tab`/`Enter` · Mouse click |
-| Page Up / Page Down candidates (2–3 pages) | Main keyboard **`-` / `+` (`=`)** · `PgUp` / `PgDn` · Click `‹ / ›` |
-| Commit raw English verbatim (Pre-Edit) | `Enter` |
-| Cancel & clear floating card | `Esc` |
+| Daily native typing (Weasel shell) | `Win + Space` → **小狼毫 · 流韵混输**, `Space` / `Tab` / `1–7` commit, `-` / `=` page |
+| **1-Click Game Zero-Injection Mode** | **`Ctrl + Alt + G`** (or right-click bottom-right **FluxIME tray icon**) |
+| Wake game chat inside combat silence | `Enter` (or `Enter / T / Y / U` in Settings; trigger letter never enters pinyin) |
+| Hide main window safely (no accidental quit) | Click Minimize or `×` → hides into Windows bottom-right system tray |
 | Force convert pre-existing text | `Alt + Q` (customizable in Settings tab) |
 
 ---
 
 ## Roadmap / 路线图
-- [x] `v6` 45M `8+2L×512d` pure-CPU INT8 engine (`0 MB VRAM`, `15 ms` short phrases)
-- [x] `v6.8` Windows 11 rounded dark floating UI, zero-backspace pre-edit, AutoCAD/PS/Steam combat silence gate, local self-learning word frequency
-- [x] `v7.0` 3-benchmark zero-leakage warm-start (`82.5%` pure ZH, jianpin & cross-syllable typo fix)
-- [x] `v8.0-Synergy` Lattice-Guided 45M + Rime Wanxiang billion-char `.gram` synergy (`42 ms` CPU, `51.3%` on 3,871, `55/100` on 100-case ZH-EN edge suite, `100%` pure-EN guard)
-- [ ] `v9` Asymmetric 120M–150M Pretrained Encoder + 2–3L Shallow Decoder + Rime Lattice (closing remaining heavy-typo & mixed-EN gap at `< 80 ms` pure CPU)
-- [ ] Native Weasel/Rime plugin or lightweight Windows TSF bridge
+- [x] `v6`–`v7` 45M pure-CPU cased Seq2Seq (`0 MB VRAM`, `100%` pure-EN guard, zero-backspace pre-edit, game silence gate)
+- [x] `v8.0-Synergy` Lattice-Guided 45M + Rime Wanxiang billion-char `.gram` (`42 ms` CPU, `51.3%` on 3,871)
+- [x] `v9.0-Qwen4L` (**流韵输入法 · FluxIME**): `91.8M` Asymmetric Qwen2.5-4L Encoder + 2L Decoder (`117 MB` INT8+FP16, `66.8%` on 500-set, `62/65` & `97.6%` span protection on 100-case) + Official Weasel `<0.4ms` Named Pipe Native Shell + `Ctrl+Alt+G` 1-Click Game Mode
+- [ ] `v10` 4-bit (`INT4`) quantization + 14B teacher distillation + bounded motor-typo lattice + local personal confusion flywheel (`~100 MB`, targeting `75–82%` on 500-set & `91–95%` clean pure Chinese)
 
 ## License & Third-Party Attributions
-- **Code**: Licensed under the **Apache License 2.0** (see [`LICENSE`](./LICENSE)).
-- **Optional Rime Runtime & Language Model** (not bundled in Git history; packaged separately in portable builds):
+- **FluxIME Code & Training Pipeline**: **Apache License 2.0** (see [`LICENSE`](./LICENSE)).
+- **Qwen2.5-0.5B Pretrained Encoder Layers (4L slice)**: **Apache-2.0** ([Qwen/Qwen2.5-0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B)).
+- **Rime Runtime & Language Model** (optional runtime pack, not stored in Git history):
   - `librime` & `librime-octagram` — **BSD-3-Clause** ([rime/librime](https://github.com/rime/librime), [lotem/librime-octagram](https://github.com/lotem/librime-octagram))
   - `rime-wanxiang` dictionary & `RIME-LMDG` (`wanxiang-lts-zh-hans.gram`) — **CC-BY-4.0** by [amzxyz](https://github.com/amzxyz/RIME-LMDG)
+- **Official Unmodified Weasel Installer (`weasel-0.17.4.0-installer.exe`)** (bundled separately in the All-in-One release package as an independent native frontend communicating over Named Pipe IPC): **GPL-3.0** ([rime/weasel](https://github.com/rime/weasel)).

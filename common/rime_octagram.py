@@ -75,6 +75,12 @@ EN_COLLISION_SKIP = frozenset({
     "tutorial", "template", "frontend", "backend", "markdown", "download", "response", "callback",
     "redirect", "endpoint", "protocol", "schedule", "calendar", "document", "password", "username",
     "hostname", "pathname", "dropdown", "checkbox", "textarea", "overflow", "face", "made",
+    # Added in Stage A: verified English collision words that accidentally parse as valid pinyin
+    "lading", "loading", "meeting", "sense", "foo", "bar", "baz", "game", "site", "date", "menu",
+    "ping", "song", "card", "border", "radius", "port", "host", "root", "user", "item", "note",
+    "list", "type", "work", "copy", "move", "edit", "view", "help", "info", "form", "font", "icon",
+    "logo", "post", "feed", "tool", "core", "path", "tree", "edge", "sync", "diff", "grep", "curl",
+    "nike", "mail", "chat", "zoom", "slack", "figma", "docker", "python", "github", "vscode",
 })
 
 # Keep alphanumeric glued tokens (e.g. `28min30s`, `5.2km`, `mp4`) intact so `min` inside `28min30s` is never sinicized!
@@ -267,11 +273,15 @@ class RimeOctagramEngine:
         en_word_count = 0
         py_word_count = 0
         has_non_py_alpha = False
-        for tok in toks:
+        for idx_t, tok in enumerate(toks):
             if tok.isspace():
                 tagged.append(("ws", tok))
             elif tok[0].isalpha() and all(c.isalpha() or c == "'" for c in tok):
-                if tok.islower() and is_valid_pinyin_word(tok):
+                # Do NOT treat tokens inside/adjacent to code function calls `foo ( x )` / `max(a, b)` as pinyin
+                prev_non_ws = next((toks[j] for j in range(idx_t - 1, -1, -1) if not toks[j].isspace()), "")
+                next_non_ws = next((toks[j] for j in range(idx_t + 1, len(toks)) if not toks[j].isspace()), "")
+                in_code_call = (next_non_ws.startswith("(")) or (prev_non_ws.endswith("(") and len(tok) <= 2)
+                if (not in_code_call) and tok.islower() and is_valid_pinyin_word(tok):
                     tagged.append(("py", tok))
                     py_char_count += len(tok)
                     py_word_count += 1

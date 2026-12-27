@@ -86,3 +86,13 @@ def normalize_mixed_proper_nouns(text: str, raw_input: str = "") -> str:
     out = re.sub(r"(?i)\bwindows\s*11\b", "Windows 11", out)
     out = re.sub(r"(?i)\bwindows\s*10\b", "Windows 10", out)
     return out
+
+
+_RE_CJK_STRAY_WS = re.compile(r"(?<=[\u3400-\u4dbf\u4e00-\u9fff])[ \t]+(?=[\u3400-\u4dbf\u4e00-\u9fff])")
+
+
+def clean_cjk_stray_spaces(text: str) -> str:
+    """Remove stray spaces strictly between adjacent CJK characters without altering CJK-Latin or Latin-Latin spacing."""
+    if not text:
+        return text
+    return _RE_CJK_STRAY_WS.sub("", text)

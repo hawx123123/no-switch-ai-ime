@@ -22,6 +22,7 @@ from common.cased_wp import CasedWordPieceTokenizer
 from common.l0_guard import check_l0_passthrough
 from common.norm_eval import is_hallucination
 from common.tokenizers import BOS_ID, EOS_ID, DecoderTokenizer, EncoderTokenizer
+from common.v9_tokenizer import V9SpanAwareEncoderTokenizer
 
 # Safe zero-false-positive Chinese typing habit normalizer (runs ONLY after L0 guard allows conversion):
 # 1. j/q/x/y + v -> u (e.g. qvan -> quan, xve -> xue, jve -> jue, yvn -> yun): never occurs in English words.
@@ -68,8 +69,13 @@ class EngineV3:
         rime_pure_zh_bonus: float = 3.5,
     ):
         self.onnx_dir = Path(onnx_dir)
-        self.cfg = json.loads((self.onnx_dir / "model_config.json").read_text(encoding="utf-8"))
-        self.enc_tok = EncoderTokenizer.load(self.onnx_dir / "encoder_vocab.json")
+        self.is_v9 = (self.onnx_dir / "v9_model_config.json").exists()
+        if self.is_v9:
+            self.cfg = json.loads((self.onnx_dir / "v9_model_config.json").read_text(encoding="utf-8"))
+            self.enc_tok = V9SpanAwareEncoderTokenizer.load(self.onnx_dir / "v9_enc_vocab.json")
+        else:
+            self.cfg = json.loads((self.onnx_dir / "model_config.json").read_text(encoding="utf-8"))
+            self.enc_tok = EncoderTokenizer.load(self.onnx_dir / "encoder_vocab.json")
         self.dec_tok = DecoderTokenizer.load(self.onnx_dir)
         self.beam_size = beam_size
         self.cache_size = cache_size
@@ -83,18 +89,29 @@ class EngineV3:
         so.inter_op_num_threads = 1
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        enc_path = self.onnx_dir / "model_a_encoder_int8.onnx"
-        if not enc_path.exists():
-            enc_path = self.onnx_dir / "model_a_encoder.onnx"
-        dec_path = self.onnx_dir / "model_a_decoder_step_int8.onnx"
-        if not dec_path.exists():
-            dec_path = self.onnx_dir / "model_a_decoder_step.onnx"
+        if self.is_v9:
+            enc_path = self.onnx_dir / "v9_encoder_int8.onnx"
+            if not enc_path.exists():
+                enc_path = self.onnx_dir / "v9_encoder.onnx"
+            dec_path = self.onnx_dir / "v9_decoder_step_int8.onnx"
+            if not dec_path.exists():
+                dec_path = self.onnx_dir / "v9_decoder_step.onnx"
+            self.dec_layers = int(self.cfg["dec_layers"])
+            self.n_heads = int(self.cfg["dec_n_heads"])
+            self.head_dim = int(self.cfg["dec_d_model"]) // self.n_heads
+        else:
+            enc_path = self.onnx_dir / "model_a_encoder_int8.onnx"
+            if not enc_path.exists():
+                enc_path = self.onnx_dir / "model_a_encoder.onnx"
+            dec_path = self.onnx_dir / "model_a_decoder_step_int8.onnx"
+            if not dec_path.exists():
+                dec_path = self.onnx_dir / "model_a_decoder_step.onnx"
+            self.dec_layers = int(self.cfg["dec_layers"])
+            self.n_heads = int(self.cfg["n_heads"])
+            self.head_dim = int(self.cfg["d_model"]) // self.n_heads
         # Load via bytes so Chinese/Unicode install paths on any Windows PC work 100% reliably
         self.enc_sess = ort.InferenceSession(enc_path.read_bytes(), sess_options=so, providers=["CPUExecutionProvider"])
         self.dec_sess = ort.InferenceSession(dec_path.read_bytes(), sess_options=so, providers=["CPUExecutionProvider"])
-        self.dec_layers = int(self.cfg["dec_layers"])
-        self.n_heads = int(self.cfg["n_heads"])
-        self.head_dim = int(self.cfg["d_model"]) // self.n_heads
 
         # Optional Stage-2 Model B Cased Pretrained Cross-Encoder Reranker
         self.rerank_sess = None
@@ -150,10 +167,10 @@ class EngineV3:
         return tot_lp / (((5.0 + (max_t + 1)) / 6.0) ** 0.6)
 
     def _beam_decode(self, src_ids: List[int], beam_size: int, max_steps: int) -> List[Tuple[str, float]]:
-        out, _, _, _ = self._beam_decode_with_mem(src_ids, beam_size, max_steps)
+        out, _, _, _, _ = self._beam_decode_with_mem(src_ids, beam_size, max_steps)
         return out
 
-    def _beam_decode_with_mem(self, src_ids: List[int], beam_size: int, max_steps: int):
+    def _beam_decode_with_mem(self, src_ids: List[int], beam_size: int, max_steps: int, cancel_fn=None):
         S = len(src_ids)
         src_arr = np.array([src_ids], dtype=np.int64)
         mask_arr = np.ones((1, S), dtype=np.float32)
@@ -196,7 +213,7 @@ class EngineV3:
                 active_indices.append(idx)
 
         if not active_indices:
-            return [(self.dec_tok.decode(s), sc) for s, sc in finished]
+            return [(self.dec_tok.decode(s), sc) for s, sc in finished], cross_k_1, cross_v_1, mask_arr, False
 
         beams_seq = [beams_seq[i] for i in active_indices]
         beams_score = beams_score[active_indices]
@@ -207,8 +224,12 @@ class EngineV3:
         cross_v_b = np.repeat(cross_v_1, B, axis=1)
         mask_b = np.repeat(mask_arr, B, axis=0)
 
+        cancelled = False
         for step in range(1, max_steps):
             if B == 0:
+                break
+            if cancel_fn is not None and cancel_fn():
+                cancelled = True
                 break
             tgt_step = np.array([[seq[-1]] for seq in beams_seq], dtype=np.int64)
             pos_step = np.array([step], dtype=np.int64)
@@ -289,7 +310,7 @@ class EngineV3:
             if txt and txt not in seen:
                 seen.add(txt)
                 out.append((txt, sc))
-        return out, cross_k_1, cross_v_1, mask_arr
+        return out, cross_k_1, cross_v_1, mask_arr, cancelled
 
     def predict(
         self,
@@ -297,6 +318,7 @@ class EngineV3:
         context: str = "",
         beam_size: int | None = None,
         use_cache: bool = True,
+        cancel_fn=None,
     ) -> Dict[str, object]:
         t0 = time.perf_counter()
         bs = beam_size or self.beam_size
@@ -322,24 +344,46 @@ class EngineV3:
                 self._put_cache(cache_key, res)
             return res
 
-        # 2. Neural Seq2Seq Beam Decoding (with safe Chinese typing-habit normalization + optional v8 Rime draft)
+        # 2. Neural Seq2Seq Beam Decoding (with safe Chinese typing-habit normalization + optional v8/v9 Rime draft)
         norm_in = normalize_neural_input(raw_input)
         rime_draft = ""
         is_clean_pure_zh = False
-        if self.rime_engine is not None and self.max_src_len >= 384:
+        if self.rime_engine is not None and (self.is_v9 or self.max_src_len >= 384):
             if hasattr(self.rime_engine, "generate_draft_info"):
                 rime_draft, is_clean_pure_zh = self.rime_engine.generate_draft_info(norm_in)
             else:
                 rime_draft = self.rime_engine.generate_draft(norm_in)
-        max_in = 200 if self.max_src_len >= 384 else 168
-        max_dr = 120 if self.max_src_len >= 384 else 0
-        src_ids = self.enc_tok.encode_pair(
-            context, norm_in, max_ctx=40, max_in=max_in, draft=rime_draft, max_draft=max_dr
-        )
-        if len(src_ids) > self.max_src_len:
-            src_ids = src_ids[: self.max_src_len - 1] + [EOS_ID]
+        if self.is_v9:
+            src_ids = self.enc_tok.encode_segments(
+                context=context,
+                raw_input=norm_in,
+                draft=rime_draft,
+                max_src_len=self.max_src_len,
+                max_ctx_toks=40,
+                max_draft_toks=80,
+            )
+        else:
+            max_in = 200 if self.max_src_len >= 384 else 168
+            max_dr = 120 if self.max_src_len >= 384 else 0
+            src_ids = self.enc_tok.encode_pair(
+                context, norm_in, max_ctx=40, max_in=max_in, draft=rime_draft, max_draft=max_dr
+            )
+            if len(src_ids) > self.max_src_len:
+                src_ids = src_ids[: self.max_src_len - 1] + [EOS_ID]
         max_steps = min(int(self.cfg["max_tgt_len"]) - 2, max(16, len(norm_in) + 16))
-        beam_cands, cross_k_1, cross_v_1, mask_arr = self._beam_decode_with_mem(src_ids, beam_size=bs, max_steps=max_steps)
+        beam_cands, cross_k_1, cross_v_1, mask_arr, was_cancelled = self._beam_decode_with_mem(
+            src_ids, beam_size=bs, max_steps=max_steps, cancel_fn=cancel_fn
+        )
+        if was_cancelled:
+            return {
+                "pred": raw_input,
+                "candidates": [raw_input],
+                "route": "CANCELLED",
+                "reason": "preempted_by_newer_keystroke",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "cache_hit": False,
+                "cancelled": True,
+            }
 
         # 2.5 Clean Pure-ZH Rime Synergy: reuse encoder memory (~6ms) to co-score Rime's billion-char draft
         #     when input is 100% valid Mandarin pinyin without explicit context, and always retain in Top-5!

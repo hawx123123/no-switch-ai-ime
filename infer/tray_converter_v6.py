@@ -49,13 +49,16 @@ except Exception:
         pass
 
 import jieba
-from common.case_postproc import normalize_mixed_proper_nouns
+from common.case_postproc import clean_cjk_stray_spaces, normalize_mixed_proper_nouns
 from common.en_complete import EnglishWordPredictor
 from common.norm_eval import has_cjk
 from common.settings_store import SettingsStore
+from common.span_shield import restore_cli_flag_spacing, run_with_span_shield
 from common.user_dict import UserLexicon
 from common.user_freq import UserFreqStore
+from common.win_tray import WindowsTrayIcon
 from infer.engine_v3 import EngineV3
+from infer.ime_bridge_server import ImeBridgeServer
 try:
     from common.rime_octagram import RimeOctagramEngine
 except Exception:
@@ -680,9 +683,17 @@ class LiveOverlayIME:
         self._buf_app_kind: str = "normal"
         self._game_chat_open: bool = False
         self._game_chat_ts: float = 0.0
+        self._game_open_vk: int = 0
+        self._game_open_ts: float = 0.0
         self._fg_has_caret: bool = False
         self.popup_visible: bool = False
         self.busy: bool = False
+        self._tray: Optional[WindowsTrayIcon] = None
+        self._is_hidden_to_tray: bool = False
+        self._tray_balloon_shown: bool = False
+        self._quitting: bool = False
+        self.game_override_mode: bool = False
+        self._bridge_srv: Optional[ImeBridgeServer] = None
 
         self._pred_seq: int = 0
         self._debounce_job: Optional[str] = None
@@ -712,13 +723,28 @@ class LiveOverlayIME:
         self._fg_lang_id: int = 0x0409
         self._fg_cn_ime_active: bool = False
 
-        self.root.title("AI 无切换中英混输 v8.0-Synergy（45M+Rime百亿字词图 · 纯CPU零显存 · 游戏静默锁）")
-        self.root.geometry("720x525")
+        is_v9_dir = (self.onnx_dir / "v9_model_config.json").exists()
+        self._ver_tag = "v9.0-Qwen4L" if is_v9_dir else "v8.1-Synergy"
+        self.root.title(f"流韵输入法 · FluxIME {self._ver_tag}（纯CPU零显存 · 托盘常驻 · 游戏静默锁）")
+        self.root.geometry("740x535")
         self.root.configure(bg=BG_APP)
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        ico_main = self._locate_asset("fluxime.ico")
+        if ico_main is not None:
+            try:
+                self.root.iconbitmap(str(ico_main))
+            except Exception:
+                pass
+        # Clicking '×' or Minimize hides cleanly to Windows bottom-right system tray (like other IMEs)
+        self.root.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
+        self.root.bind("<Unmap>", self._on_root_unmap)
 
         self._build_main_ui()
         self._build_canvas_card()
+        self._build_system_tray()
+        if "--tray" in sys.argv or "--minimized" in sys.argv:
+            self._is_hidden_to_tray = True
+            self._tray_balloon_shown = True
+            self.root.withdraw()
         self._load_async()
         self.root.after(12, self._poll_events)
         self.root.after(160, self._update_live_diag)
@@ -754,7 +780,7 @@ class LiveOverlayIME:
         # Header + Tab Switcher
         hdr = tk.Frame(outer, bg=BG_APP)
         hdr.pack(fill="x", pady=(0, 8))
-        tk.Label(hdr, text="AI 无切换中英混输 · v8.0-Synergy", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
+        tk.Label(hdr, text=f"流韵输入法 · FluxIME {self._ver_tag}", fg=PILL_AI, bg=BG_APP, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
 
         tab_bar = tk.Frame(hdr, bg=BG_PANEL, padx=3, pady=3, highlightbackground=BORDER_CARD, highlightthickness=1)
         tab_bar.pack(side="right")
@@ -769,7 +795,7 @@ class LiveOverlayIME:
         )
         self.btn_tab_keys.pack(side="left")
 
-        self.lbl_state = tk.Label(outer, text="⏳ 正在加载并预热 v6 (8+2L×512d INT8) 本地模型...", fg="#F0C674", bg=BG_APP, font=("Microsoft YaHei UI", 9))
+        self.lbl_state = tk.Label(outer, text=f"⏳ 正在加载并预热 流韵 FluxIME {self._ver_tag} 本地纯 CPU 引擎...", fg="#F0C674", bg=BG_APP, font=("Microsoft YaHei UI", 9))
         self.lbl_state.pack(anchor="w", pady=(0, 8))
 
         # Container for Tab pages
@@ -805,9 +831,10 @@ class LiveOverlayIME:
         def _toggle_master():
             self.settings.set_many({"enabled": bool(self.var_enabled.get())})
             self._apply_settings_to_runtime()
+            self._sync_tray_state()
 
         tk.Checkbutton(
-            top_bar, text="总开关：启用 AI 无切换混输", variable=self.var_enabled, command=_toggle_master,
+            top_bar, text="总开关：启用 流韵 FluxIME 混输", variable=self.var_enabled, command=_toggle_master,
             fg=TXT_MAIN, bg=BG_PANEL, selectcolor=BG_INPUT,
             activebackground=BG_PANEL, activeforeground=PILL_AI,
             font=("Microsoft YaHei UI", 10, "bold"),
@@ -818,6 +845,12 @@ class LiveOverlayIME:
             bg="#263038", fg=PILL_AI, relief="flat", padx=10, pady=2,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right")
+        self.btn_game_mode = tk.Button(
+            top_bar, text="🎮 一键游戏无注入模式 (Ctrl+Alt+G)", command=self._toggle_game_mode,
+            bg="#263038", fg="#F0C674", relief="flat", padx=10, pady=2,
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        )
+        self.btn_game_mode.pack(side="right", padx=(0, 8))
 
         self.lbl_summary = tk.Label(
             parent, text="", fg=TXT_MAIN, bg=BG_PANEL, justify="left", anchor="w",
@@ -831,19 +864,29 @@ class LiveOverlayIME:
 
         btm = tk.Frame(parent, bg=BG_APP)
         btm.pack(fill="x", pady=(4, 0))
-        self.lbl_last = tk.Label(btm, text="最近上屏：尚未触发（最小化窗口即可后台常驻）", fg=TXT_MUTED, bg=BG_APP, font=("Microsoft YaHei UI", 9))
+        self.lbl_last = tk.Label(btm, text="最近上屏：尚未触发（最小化或点×将隐藏到任务栏右下角托盘）", fg=TXT_MUTED, bg=BG_APP, font=("Microsoft YaHei UI", 9))
         self.lbl_last.pack(side="left")
 
         tk.Button(
-            btm, text="打开热词本", command=self._open_user_dict,
-            bg="#283038", fg=TXT_MAIN, relief="flat", padx=10, pady=3,
-            font=("Microsoft YaHei UI", 9), cursor="hand2",
+            btm, text="彻底退出", command=self._on_close,
+            bg="#4A2226", fg="#FF9B9B", relief="flat", padx=9, pady=3,
+            font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
         ).pack(side="right")
         tk.Button(
-            btm, text="预览皮肤(2页)", command=self._test_popup_btn,
-            bg="#283038", fg=PILL_AI, relief="flat", padx=10, pady=3,
+            btm, text="隐藏到托盘", command=self._hide_to_tray,
+            bg="#1E3A36", fg=PILL_AI, relief="flat", padx=9, pady=3,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
-        ).pack(side="right", padx=(0, 8))
+        ).pack(side="right", padx=(0, 6))
+        tk.Button(
+            btm, text="打开热词本", command=self._open_user_dict,
+            bg="#283038", fg=TXT_MAIN, relief="flat", padx=9, pady=3,
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        ).pack(side="right", padx=(0, 6))
+        tk.Button(
+            btm, text="预览皮肤(2页)", command=self._test_popup_btn,
+            bg="#283038", fg=PILL_AI, relief="flat", padx=9, pady=3,
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        ).pack(side="right", padx=(0, 6))
 
     def _refresh_home_summary(self):
         cm_label = dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), "单空格 + Tab（搜狗/微信手感，推荐）")
@@ -1252,7 +1295,7 @@ class LiveOverlayIME:
             self._game_chat_open = False
         self._fg_hwnd = hwnd
         self._fg_exe = exe
-        self._fg_kind = _classify_app(exe, full, self.extra_cad_exes)
+        self._fg_kind = "game" if self.game_override_mode else _classify_app(exe, full, self.extra_cad_exes)
         self._fg_is_self = (pid_val == self.own_pid)
         self._fg_lang_id = lang_id
         self._fg_has_caret = _has_native_text_caret(hwnd) if hwnd else False
@@ -1299,6 +1342,13 @@ class LiveOverlayIME:
             ms = (time.perf_counter() - t0) * 1000
             self.engine = eng
             self._rime_engine = rime
+            # Start shared local Named-Pipe + HTTP bridge for native Weasel/Rime shell (zero extra RAM!)
+            try:
+                srv = ImeBridgeServer(eng, user_dict=self.user_dict, user_freq=self.user_freq, en_pred=self.en_pred)
+                srv.start()
+                self._bridge_srv = srv
+            except Exception as exc:
+                self._log(f"BRIDGE_ERR {exc}")
             self.ev_queue.put(("ENGINE_READY", ms))
         threading.Thread(target=_w, daemon=True).start()
 
@@ -1338,6 +1388,8 @@ class LiveOverlayIME:
                         cur_fg = int(user32.GetForegroundWindow() or 0)
                         if cur_fg != self._fg_hwnd:
                             self._fg_hwnd = cur_fg
+                            self._game_chat_open = False
+                            self._game_open_vk = 0
                             with self.buf_lock:
                                 if self._buf:
                                     self._buf = ""
@@ -1376,20 +1428,40 @@ class LiveOverlayIME:
                         if vk in (VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_CAPITAL, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
-                        # ---- Game Combat Silence Gate: ZERO popups on 1234/QWER/WASD until user presses Enter (or caret box)! ----
-                        if self._fg_kind == "game" and self.game_chat_gate != "always" and not self._fg_has_caret:
-                            if self._game_chat_open and (now - self._game_chat_ts) > 15.0 and not self._buf:
+                        # ---- Game Combat Silence Gate: ZERO popups on 1234/QWER/WASD until user presses Enter/T/Y/U! ----
+                        # NOTE: Do NOT bypass on `_fg_has_caret` (Borderless/Steam games often report a dummy caret,
+                        # which previously leaked the chat-open trigger letter `t`/`y` straight into the pinyin buffer!).
+                        if self._fg_kind == "game" and self.game_chat_gate != "always":
+                            if self._game_chat_open and (now - self._game_chat_ts) > 12.0 and not self._buf:
                                 self._game_chat_open = False
+                                self._game_open_vk = 0
                             if not self._game_chat_open:
                                 open_vks = (VK_RETURN,) if self.game_chat_gate == "enter_only" else (VK_RETURN, ord("Y"), ord("T"), ord("U"))
                                 if vk in open_vks and not (ctrl_down or alt_down or shift_down or win_down):
                                     self._game_chat_open = True
                                     self._game_chat_ts = now
+                                    self._game_open_vk = vk
+                                    self._game_open_ts = now
+                                    with self.buf_lock:
+                                        self._buf = ""
+                                        self._buf_preedit = False
+                                        self._last_space_ts = 0.0
+                                        self.ev_queue.put(("HIDE", 0))
+                                # Pass trigger key (`T`/`Y`/`Enter`) straight to the game to open chat; NEVER add to pinyin!
                                 return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
                             else:
+                                # Swallow OS key-repeat or instant bounce of the chat-open trigger (`t`/`y`/`u`) so it never leaks into pinyin!
+                                if (
+                                    self._game_open_vk in (ord("Y"), ord("T"), ord("U"))
+                                    and vk == self._game_open_vk
+                                    and (now - self._game_open_ts) < 0.35
+                                    and (is_repeat or not self._buf)
+                                ):
+                                    return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
                                 self._game_chat_ts = now
                                 if vk == VK_RETURN and not shift_down and not (self.popup_visible and self.selected_idx > 0):
                                     self._game_chat_open = False
+                                    self._game_open_vk = 0
                                     self.popup_visible = False
                                     with self.buf_lock:
                                         if self._buf:
@@ -1400,6 +1472,7 @@ class LiveOverlayIME:
                                     return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
                                 if vk == VK_ESCAPE:
                                     self._game_chat_open = False
+                                    self._game_open_vk = 0
                                     self.popup_visible = False
                                     with self.buf_lock:
                                         if self._buf:
@@ -1608,15 +1681,20 @@ class LiveOverlayIME:
             self._log(f"HOOK_MOUNTED ok={self._hook_ok} handle={self._hook_handle}")
 
             self._register_fallback_hk()
+            # Register global Ctrl+Alt+G (id=2) for 1-click Game Zero-Injection Mode!
+            user32.RegisterHotKey(None, 2, 0x0002 | 0x0001, ord("G"))
             msg = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == WM_HOTKEY and msg.wParam == 1 and self.enabled:
                     self.ev_queue.put(("ALTQ_FALLBACK", 0))
+                elif msg.message == WM_HOTKEY and msg.wParam == 2:
+                    self.ev_queue.put(("TOGGLE_GAME_MODE", 0))
                 elif msg.message == WM_APP_REBIND_HOTKEY:
                     self._register_fallback_hk()
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
             user32.UnregisterHotKey(None, 1)
+            user32.UnregisterHotKey(None, 2)
             self._cleanup_hook()
 
         threading.Thread(target=_loop, daemon=True).start()
@@ -1630,8 +1708,138 @@ class LiveOverlayIME:
             self._hook_handle = None
             self._hook_ok = False
 
-    def _on_close(self):
+    # ---------- Native Windows Bottom-Right System Tray Icon ----------
+    def _locate_asset(self, filename: str) -> Optional[Path]:
+        for p in (
+            APP_DIR / "assets" / filename,
+            APP_DIR / "_internal" / "assets" / filename,
+            Path(__file__).resolve().parent.parent / "assets" / filename,
+        ):
+            if p.exists():
+                return p
+        return None
+
+    def _tray_tooltip_text(self) -> str:
+        if self.game_override_mode:
+            return f"流韵输入法 · FluxIME {self._ver_tag} [游戏无注入模式]"
+        if not self.enabled:
+            return f"流韵输入法 · FluxIME {self._ver_tag} [已暂停]"
+        return f"流韵输入法 · FluxIME {self._ver_tag}（单击打开主窗口 / 右键菜单）"
+
+    def _sync_tray_state(self):
+        if self._tray is not None:
+            self._tray.update_state(
+                tooltip=self._tray_tooltip_text(),
+                enabled=self.enabled,
+                game_mode=self.game_override_mode,
+            )
+
+    def _build_system_tray(self):
+        try:
+            tray = WindowsTrayIcon(
+                tooltip=self._tray_tooltip_text(),
+                icon_path=self._locate_asset("fluxime.ico"),
+                icon_game_path=self._locate_asset("fluxime_game.ico"),
+                icon_paused_path=self._locate_asset("fluxime_paused.ico"),
+                on_restore=lambda: self.ev_queue.put(("TRAY_RESTORE", None)),
+                on_toggle_game=lambda: self.ev_queue.put(("TOGGLE_GAME_MODE", None)),
+                on_toggle_enabled=lambda: self.ev_queue.put(("TRAY_TOGGLE_ENABLED", None)),
+                on_open_dict=lambda: self.ev_queue.put(("TRAY_OPEN_DICT", None)),
+                on_quit=lambda: self.ev_queue.put(("TRAY_QUIT", None)),
+            )
+            if tray.start():
+                self._tray = tray
+                self._sync_tray_state()
+        except Exception as e:
+            self._log(f"TRAY_INIT_ERR: {e}")
+
+    def _toggle_game_mode(self):
+        self.game_override_mode = not self.game_override_mode
+        self._game_chat_open = False
+        self._game_open_vk = 0
+        with self.buf_lock:
+            self._buf = ""
+            self._buf_preedit = False
         self._hide_card()
+        if self.game_override_mode:
+            # Switch active window to native US English (0x0409) so Weasel/native IME sleeps cleanly during gaming!
+            try:
+                fg = user32.GetForegroundWindow()
+                if fg:
+                    user32.PostMessageW(fg, 0x0050, 0, 0x00000409)
+            except Exception:
+                pass
+            if hasattr(self, "btn_game_mode"):
+                self.btn_game_mode.config(text="🎮 游戏无注入模式：已开启 (按 Ctrl+Alt+G 退出)", bg="#4A3818", fg="#FFD580")
+        else:
+            if hasattr(self, "btn_game_mode"):
+                self.btn_game_mode.config(text="🎮 一键游戏无注入模式 (Ctrl+Alt+G)", bg="#263038", fg="#F0C674")
+        self._sync_tray_state()
+        self._log(f"GAME_OVERRIDE_MODE={self.game_override_mode}")
+
+    def _toggle_enabled_from_tray(self):
+        new_val = not self.enabled
+        self.var_enabled.set(new_val)
+        self.settings.set_many({"enabled": new_val})
+        self._apply_settings_to_runtime()
+        self._sync_tray_state()
+
+    def _on_root_unmap(self, event=None):
+        if self._quitting or self._is_hidden_to_tray:
+            return
+        try:
+            if event is not None and event.widget is self.root and self.root.state() == "iconic":
+                self._hide_to_tray()
+        except Exception:
+            pass
+
+    def _hide_to_tray(self):
+        if self._quitting:
+            return
+        if self._tray is None:
+            # Fallback to normal taskbar minimize if tray icon failed to register
+            try:
+                self.root.iconify()
+            except Exception:
+                pass
+            return
+        self._is_hidden_to_tray = True
+        try:
+            self.root.withdraw()
+            if not self._tray_balloon_shown:
+                self._tray_balloon_shown = True
+                self._tray.show_balloon(
+                    "流韵输入法 · FluxIME 已在后台运行",
+                    "已隐藏到任务栏右下角托盘图标，单击可恢复主窗口，右键可切换游戏模式或退出。",
+                )
+        except Exception:
+            pass
+
+    def _restore_from_tray(self):
+        self._is_hidden_to_tray = False
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def _on_close(self):
+        self._quitting = True
+        self._hide_card()
+        if self._bridge_srv is not None:
+            try:
+                self._bridge_srv.stop()
+            except Exception:
+                pass
+            self._bridge_srv = None
+        if self._tray is not None:
+            try:
+                self._tray.stop()
+            except Exception:
+                pass
+            self._tray = None
         self._cleanup_hook()
         if self._hook_tid:
             try:
@@ -1650,8 +1858,10 @@ class LiveOverlayIME:
                     if not self._hook_ok:
                         self._start_hook_thread()
                     self._log(f"ENGINE_READY ms={ms:.0f}")
+                    rime_tag = "+Rime词图" if self._rime_engine is not None else "纯神经"
+                    br_tag = "+小狼毫桥接" if self._bridge_srv is not None else ""
                     self.lbl_state.config(
-                        text=f"✅ v6 INT8 就绪 ({ms:.0f}ms | 0MB显存) · 暗夜圆角多页预测已启动", fg=PILL_AI
+                        text=f"✅ 流韵 FluxIME {self._ver_tag} ({rime_tag}{br_tag}) 就绪 ({ms:.0f}ms | 0MB显存)", fg=PILL_AI
                     )
                 elif ev == "LIVE_RESULT":
                     seq, core, choices, route, ms, fg_hwnd = arg
@@ -1674,6 +1884,17 @@ class LiveOverlayIME:
                     self._commit_raw_english()
                 elif ev == "ALTQ_FALLBACK":
                     self._handle_altq_fallback()
+                elif ev == "TOGGLE_GAME_MODE":
+                    self._toggle_game_mode()
+                elif ev == "TRAY_RESTORE":
+                    self._restore_from_tray()
+                elif ev == "TRAY_TOGGLE_ENABLED":
+                    self._toggle_enabled_from_tray()
+                elif ev == "TRAY_OPEN_DICT":
+                    self._open_user_dict()
+                elif ev == "TRAY_QUIT":
+                    self._on_close()
+                    return
         except queue.Empty:
             pass
         if self.root.winfo_exists():
@@ -1702,11 +1923,18 @@ class LiveOverlayIME:
                 pass
         self._debounce_job = self.root.after(35, lambda: self._run_live_predict(fg_hwnd))
 
-    def _compute_candidates(self, core: str) -> Tuple[List[str], str, float]:
-        # Adaptive beam size: short words get beam=14 (~15-22ms -> 2 full pages!), medium=6, long=4
+    def _compute_candidates(self, core: str, cancel_fn=None) -> Tuple[List[str], str, float]:
+        # Adaptive beam size:
+        # - Short phrases get beam=14 (2 full candidate pages!)
+        # - For v9-4L, long sentences (>20 chars) automatically use beam=1 (71ms P50 with identical 66.8% soft_em!)
         n = len(core)
-        beam = 14 if n <= 12 else (6 if n <= 24 else 4)
-        res = self.engine.predict(core, context="", beam_size=beam, use_cache=True)
+        if getattr(self.engine, "is_v9", False):
+            beam = 14 if n <= 10 else (4 if n <= 20 else 1)
+        else:
+            beam = 14 if n <= 12 else (6 if n <= 24 else 4)
+        res = run_with_span_shield(self.engine, core, context="", beam_size=beam, use_cache=True, cancel_fn=cancel_fn)
+        if res.get("cancelled"):
+            return [], "CANCELLED", float(res.get("latency_ms", 0.0))
         route = str(res.get("route", "L2_SLM_MIX"))
         ms = float(res.get("latency_ms", 0.0))
         raw_cands = list(res.get("candidates", [core]))
@@ -1717,7 +1945,10 @@ class LiveOverlayIME:
             cands = []
             seen = set()
             for c in raw_cands:
-                p = self.user_dict.apply(normalize_mixed_proper_nouns(str(c), core), core)
+                p = self.user_dict.apply(
+                    restore_cli_flag_spacing(clean_cjk_stray_spaces(normalize_mixed_proper_nouns(str(c), core)), core),
+                    core,
+                )
                 if p and p not in seen:
                     seen.add(p)
                     cands.append(p)
@@ -1769,8 +2000,9 @@ class LiveOverlayIME:
 
         def _worker():
             try:
-                choices, route, ms = self._compute_candidates(core)
-                self.ev_queue.put(("LIVE_RESULT", (seq, core, choices, route, ms, fg_hwnd)))
+                choices, route, ms = self._compute_candidates(core, cancel_fn=lambda: seq != self._pred_seq)
+                if route != "CANCELLED":
+                    self.ev_queue.put(("LIVE_RESULT", (seq, core, choices, route, ms, fg_hwnd)))
             except Exception:
                 pass
 
@@ -1979,11 +2211,22 @@ class LiveOverlayIME:
 
 
 def _locate_onnx_dir() -> Path:
-    for d in ("onnx_v8_prod", "onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod", "onnx_v4_prod", "onnx_v3_prod"):
+    if "--onnx-dir" in sys.argv:
+        idx = sys.argv.index("--onnx-dir")
+        if idx + 1 < len(sys.argv):
+            p = Path(sys.argv[idx + 1])
+            if not p.is_absolute():
+                p = APP_DIR / p
+            if p.exists():
+                return p
+    for d in ("onnx_v9_full_4L", "onnx_v9_prod", "onnx_v8_prod", "onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod"):
         p = APP_DIR / d
-        if (p / "model_a_encoder_int8.onnx").exists() or (p / "model_a_encoder.onnx").exists():
+        if any(
+            (p / fn).exists()
+            for fn in ("v9_encoder_int8.onnx", "v9_encoder.onnx", "model_a_encoder_int8.onnx", "model_a_encoder.onnx")
+        ):
             return p
-    raise FileNotFoundError(f"未在 {APP_DIR} 找到 onnx_v8_prod / onnx_v7_prod / onnx_v6_prod 模型目录！")
+    raise FileNotFoundError(f"未在 {APP_DIR} 找到 onnx_v9_full_4L / onnx_v8_prod 模型目录！")
 
 
 def _locate_rime_engine():
@@ -2036,6 +2279,11 @@ def main():
         if rime is not None:
             r4 = eng.predict("womingtianzaoshangfeixianchuchai", context="", beam_size=4, use_cache=False)
             assert "西安" in r4["pred"], f"Expected Rime Synergy to nail 西安, got {r4}"
+        r5 = run_with_span_shield(eng, "// TODO: xiu fu zhe ge bug", context="", beam_size=4, use_cache=False)
+        assert r5["pred"].startswith("// TODO: "), f"Expected SpanShield comment prefix preserved, got {r5}"
+        r6 = eng.predict("womingtianzaoshangfeixianchuchai", context="", beam_size=4, use_cache=False, cancel_fn=lambda: True)
+        assert r6.get("cancelled") is True, f"Expected cooperative BeamCancel preemption, got {r6}"
+        if rime is not None:
             rime.close()
 
         def _dummy_cb(nCode, wParam, lParam):
@@ -2047,13 +2295,16 @@ def main():
 
         out = {
             "status": "OK",
-            "mode": "GAME_CHAT_GATE_V6_8",
+            "mode": "GAME_CHAT_GATE_V9_0_QWEN4L" if eng.is_v9 else "GAME_CHAT_GATE_V8_1_SYNERGY",
+            "onnx_dir": str(onnx_dir),
             "app_dir": str(APP_DIR),
             "bupian_total_cands": len(r1["candidates"]),
             "bupian_pages": (len(r1["candidates"]) + PAGE_SIZE - 1) // PAGE_SIZE,
             "bupian_ms": round(float(r1["latency_ms"]), 1),
             "e_route": r2["route"],
             "en_sug": full_en[:2],
+            "span_shield_sample": r5["pred"],
+            "beam_cancel_ok": bool(r6.get("cancelled")),
         }
         (APP_DIR / "_selftest_ok.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
         return

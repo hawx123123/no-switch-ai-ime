@@ -1,0 +1,82 @@
+# Rime schema: No-Switch AI IME v9.0-Qwen4L (Native Windows TSF via Weasel 0.18+)
+schema:
+  schema_id: noswitch_ai
+  name: 流韵混输 (FluxIME)
+  version: "0.9.0"
+  author:
+    - FluxIME (no-switch-ai-ime)
+  description: |
+    流韵输入法 FluxIME v9.0-Qwen4L：本地纯 CPU 零显存中英免切换混输方案（91.8M 非对称预训练 + Rime 万象百亿字 .gram）。
+    通过 Win32 命名管道与后台共享推理引擎通信（<0.4ms IPC），后台未启动时自动降级回原生 Rime 万象。
+
+switches:
+  - name: ascii_mode
+    reset: 0
+    states: [ 流韵, 纯英 ]
+  - name: full_shape
+    states: [ 半角, 全角 ]
+  - name: ascii_punct
+    states: [ 。，, ．， ]
+
+engine:
+  processors:
+    - ascii_composer
+    - recognizer
+    - key_binder
+    - speller
+    - punctuator
+    - selector
+    - navigator
+    - express_editor
+  segmentors:
+    - ascii_segmentor
+    - matcher
+    - abc_segmentor
+    - punct_segmentor
+    - fallback_segmentor
+  translators:
+    - punct_translator
+    - lua_translator@noswitch_ai_translator
+    - script_translator
+  filters:
+    - lua_filter@noswitch_ai_filter
+    - uniquifier
+
+speller:
+  # Allow uppercase, digits, underscore, hyphen, dot, slash inside preedit so English/code
+  # (PyTorch, WeChat, git-push, v9.0, foo_bar) stay in one continuous span for v9.0-Qwen4L!
+  alphabet: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.'/"
+  initials: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  delimiter: " '"
+
+translator:
+  dictionary: wanxiang
+  prism: noswitch_ai
+  enable_sentence: true
+  enable_user_dict: true
+  enable_completion: true
+  preedit_format: []
+
+grammar:
+  language: wanxiang-lts-zh-hans
+  collocation_max_length: 5
+  collocation_min_length: 2
+  collocation_penalty: -10
+  non_collocation_penalty: -12
+  weak_collocation_penalty: -24
+  rear_penalty: -18
+
+punctuator:
+  import_preset: default
+
+key_binder:
+  import_preset: default
+  bindings:
+    - { when: has_menu, accept: minus, send: Page_Up }
+    - { when: has_menu, accept: equal, send: Page_Down }
+    - { when: composing, accept: Tab, send: space }
+
+recognizer:
+  import_preset: default
+  patterns:
+    url: "^(www[.]|https?:|ftp[.:]|mailto:|file:).*$|^[a-z]+[.].+$"
