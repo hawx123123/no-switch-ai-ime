@@ -139,11 +139,14 @@ IMC_GETOPENSTATUS = 0x0005
 
 PAGE_SIZE = 7
 
-# Code editors & terminals: silent by default
+# Code editors, terminals & Windows system/process managers: silent zero-intercept passthrough by default
 SILENT_CODE_EXES = {
     "code.exe", "cursor.exe", "windsurf.exe", "pycharm64.exe", "idea64.exe",
     "webstorm64.exe", "clion64.exe", "devenv.exe", "windowsterminal.exe",
     "cmd.exe", "powershell.exe", "pwsh.exe", "mintty.exe", "alacritty.exe",
+    "taskmgr.exe", "procexp.exe", "procexp64.exe", "processhacker.exe",
+    "systeminformer.exe", "regedit.exe", "mmc.exe", "perfmon.exe",
+    "resmon.exe", "msconfig.exe", "eventvwr.exe",
 }
 
 # CAD / Adobe / DCC apps (zero-intercept passthrough for e/l/tr/v/b; live card at >=3 letters in text boxes)
