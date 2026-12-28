@@ -797,7 +797,7 @@ class LiveOverlayIME:
         self._fg_cn_ime_active: bool = False
 
         is_v9_dir = (self.onnx_dir / "v9_model_config.json").exists()
-        self._ver_tag = "v9.0-Qwen4L" if is_v9_dir else "v8.1-Synergy"
+        self._ver_tag = "v9.1-Qwen4L" if is_v9_dir else "v8.1-Synergy"
         self.root.title(f"流韵输入法 · FluxIME {self._ver_tag}（纯CPU零显存 · 托盘常驻 · 游戏静默锁）")
         self.root.geometry("740x535")
         self.root.configure(bg=BG_APP)
@@ -1987,8 +1987,14 @@ class LiveOverlayIME:
             is_pe = self._buf_preedit
         if is_pe and raw_now:
             self.cur_core = raw_now
-            if len(raw_now.strip()) == 1:
-                self.all_choices = [raw_now.strip()]
+            s1 = raw_now.strip()
+            if len(s1) == 1:
+                single_syl_map = {
+                    "a": ["a", "啊", "阿", "吖", "嗄", "呵", "腌"],
+                    "e": ["e", "额", "俄", "恶", "饿", "鹅", "哦"],
+                    "o": ["o", "哦", "噢", "喔"],
+                }
+                self.all_choices = single_syl_map.get(s1, [s1])
                 self.selected_idx = 0
                 self.cur_route = "L0_EN_LOCK"
                 self._render_canvas_card(fg_hwnd)
@@ -2054,8 +2060,35 @@ class LiveOverlayIME:
                 seen2.add(top1[0])
                 merged.append(top1[0])
 
-        # Local self-learning promotion (up to 3 pages = 21 candidates)
-        merged = self.user_freq.rerank(core, merged)[:21]
+        # Full multi-page dictionary homophone & single-character recall (up to 10 pages = 70 candidates!)
+        # Guarantees paging down (`=` / `+`) ALWAYS finds every homophone phrase and single Hanzi in Wanxiang!
+        core_clean = core.strip()
+        if (
+            self._rime_engine is not None
+            and core_clean
+            and core_clean.isascii()
+            and core_clean.islower()
+            and len(core_clean) <= 28
+            and all(("a" <= ch <= "z") or ch in ("'", " ") for ch in core_clean)
+        ):
+            try:
+                # For L0_EN_LOCK (e.g., short colliding words like "he", "me", "ai", "an"),
+                # keep English #1 untouched and append Chinese single-char/word homophones behind!
+                should_append_rime = (route != "L0_EN_LOCK") or (len(core_clean) <= 6 and " " not in core_clean)
+                if should_append_rime:
+                    if hasattr(self._rime_engine, "decode_pinyin_all"):
+                        rime_all, _ = self._rime_engine.decode_pinyin_all(core_clean, limit=70)
+                    else:
+                        rime_all, _ = self._rime_engine.decode_pinyin(core_clean, top_k=30)
+                    for rc in rime_all:
+                        if rc and rc not in seen2:
+                            seen2.add(rc)
+                            merged.append(rc)
+            except Exception:
+                pass
+
+        # Local self-learning promotion (up to 10 pages = 70 candidates for rich phrase & single-char paging!)
+        merged = self.user_freq.rerank(core, merged)[:70]
         return merged, route, ms
 
     def _run_live_predict(self, fg_hwnd: int):

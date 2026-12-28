@@ -151,6 +151,14 @@ class RimeCandidate(ctypes.Structure):
     ]
 
 
+class RimeCandidateListIterator(ctypes.Structure):
+    _fields_ = [
+        ("ptr", ctypes.c_void_p),
+        ("index", ctypes.c_int),
+        ("candidate", RimeCandidate),
+    ]
+
+
 class RimeMenu(ctypes.Structure):
     _fields_ = [
         ("page_size", ctypes.c_int),
@@ -194,6 +202,12 @@ class RimeOctagramEngine:
         self.rime.RimeGetContext.restype = ctypes.c_int
         self.rime.RimeFreeContext.argtypes = [ctypes.POINTER(RimeContext)]
         self.rime.RimeFreeContext.restype = ctypes.c_int
+        self.rime.RimeCandidateListBegin.argtypes = [ctypes.c_size_t, ctypes.POINTER(RimeCandidateListIterator)]
+        self.rime.RimeCandidateListBegin.restype = ctypes.c_bool
+        self.rime.RimeCandidateListNext.argtypes = [ctypes.POINTER(RimeCandidateListIterator)]
+        self.rime.RimeCandidateListNext.restype = ctypes.c_bool
+        self.rime.RimeCandidateListEnd.argtypes = [ctypes.POINTER(RimeCandidateListIterator)]
+        self.rime.RimeCandidateListEnd.restype = None
         self.rime.RimeSetOption.argtypes = [ctypes.c_size_t, ctypes.c_char_p, ctypes.c_int]
 
         # Keep byte buffers alive for the lifetime of the engine
@@ -249,6 +263,44 @@ class RimeOctagramEngine:
                 cands.append(ctx.commit_text_preview.decode("utf-8", errors="ignore"))
             self.rime.RimeFreeContext(ctypes.byref(ctx))
         self.rime.RimeClearComposition(self.sid)
+        ms = (time.perf_counter() - t0) * 1000.0
+        return (cands, ms)
+
+    def decode_pinyin_all(self, py_str: str, limit: int = 70) -> Tuple[List[str], float]:
+        """Return up to `limit` deduplicated multi-page candidates (phrases + single chars) via RimeCandidateListIterator.
+        Prioritizes common BMP CJK characters (U+4E00..U+9FFF) ahead of rare Extension A/B glyphs to avoid tofu boxes."""
+        seq = re.sub(r"\s+", "'", py_str.strip().lower())
+        seq = re.sub(r"[^a-z']", "", seq).strip("'")
+        if not seq:
+            return ([], 0.0)
+
+        t0 = time.perf_counter()
+        self.rime.RimeClearComposition(self.sid)
+        self.rime.RimeSimulateKeySequence(self.sid, seq.encode("ascii"))
+
+        common: List[str] = []
+        rare: List[str] = []
+        seen = set()
+        it = RimeCandidateListIterator()
+        if self.rime.RimeCandidateListBegin(self.sid, ctypes.byref(it)):
+            scanned = 0
+            max_scan = max(limit * 3, 210)
+            while scanned < max_scan and len(common) < limit and self.rime.RimeCandidateListNext(ctypes.byref(it)):
+                scanned += 1
+                raw_t = it.candidate.text
+                if not raw_t:
+                    continue
+                txt = raw_t.decode("utf-8", errors="ignore").strip()
+                if not txt or txt in seen:
+                    continue
+                seen.add(txt)
+                if all("\u4e00" <= ch <= "\u9fff" or ch.isascii() for ch in txt):
+                    common.append(txt)
+                else:
+                    rare.append(txt)
+            self.rime.RimeCandidateListEnd(ctypes.byref(it))
+        self.rime.RimeClearComposition(self.sid)
+        cands = (common + rare)[:limit]
         ms = (time.perf_counter() - t0) * 1000.0
         return (cands, ms)
 
