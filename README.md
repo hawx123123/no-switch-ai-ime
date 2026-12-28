@@ -1,8 +1,8 @@
 # 流韵输入法 · FluxIME (`v0.9.0` / `no-switch-ai-ime`)
 
-> **Zero `Shift` toggling. Zero GPU VRAM (`0 MB`). Asymmetric `91.8M` Pretrained Qwen2.5-4L + Rime Billion-Char `.gram` Pure-CPU IME — now with an Official Weasel Native Windows TSF Shell Bridge (`< 0.4 ms` Named Pipe) and 1-Click Game Zero-Injection Mode (`Ctrl + Alt + G`).**
+> **Zero `Shift` toggling. Zero GPU VRAM (`0 MB`). Standalone Asymmetric `91.8M` Pretrained Qwen2.5-4L + Rime Billion-Char `.gram` Pure-CPU IME for Windows.**
 >
-> **流韵输入法（FluxIME）** 是一款专为 Windows 打造的 **100% 本地离线、纯 CPU（`0 MB` 显存）免切换中英混输输入法**。采用「**Qwen2.5-0.5B 前 4 层预训练编码器 + 2 层浅解码器（`91.8M` / `117 MB` INT8+FP16）** + **Rime 万象 157 万词库 & 百亿字 `.gram`**」双向协同架构，同时支持 **小狼毫原生系统输入法壳**（完美光标跟随、免剪贴板）与 **游戏一键无注入浮窗模式**（`100%` 防游戏误弹、AutoCAD/PS 单键命令零卡汉字）。
+> **流韵输入法（FluxIME）** 是一款专为 Windows 打造的 **100% 本地离线、纯 CPU（`0 MB` 显存）免切换中英混输输入法**。采用「**Qwen2.5-0.5B 前 4 层预训练编码器 + 2 层浅解码器（`91.8M` / `117 MB` INT8+FP16）** + **Rime 万象 157 万词库 & 百亿字 `.gram`**」双向协同架构，绿色独立免装第三方输入法，支持**不删字预编辑、AutoCAD/PS 单键命令零卡汉字、Steam/PC 游戏战斗静默锁与原生 Windows 右下角系统托盘**。
 
 ---
 
@@ -16,9 +16,9 @@
 - **Stage-A Zero-Cost Structural & Mixed-Span Protection (`SpanShield`)**:
   - Preserves multi-line `\n`, Markdown list/link/comment prefixes (`// TODO: `), pre-existing CJK spans, CLI short flags (`-I`, `--force`), and cleans stray CJK-CJK whitespace — lifting protected-span preservation to **`97.6% (83/85)`** (`9/10` categories with zero damaged spans).
   - Added cooperative per-step beam preemption (`BeamCancel`) so rapid burst typing immediately cancels superseded background decodes.
-- **Native Windows TSF Shell + 1-Click Game Mode (Dual Frontend, Single Shared Engine)**:
-  - **Native Daily Mode**: Built-in Win32 Named Pipe (`\\.\pipe\noswitch_ai_ime`, **`0.33 ms` RTT**) & HTTP (`127.0.0.1:18765`) bridge connects directly to **official unmodified Weasel (`小狼毫 0.17.4+`)** via pure `librime-lua` (`weasel_bridge/lua/noswitch_ai.lua`) with **zero extra DLLs** (`luasocket` not required) and instant `< 4 ms` offline fallback.
-  - **1-Click Game Zero-Injection Mode (`Ctrl + Alt + G`)**: Automatically switches the foreground game to native `ENG` layout (letting the native IME sleep with zero DLL injection risk) and activates our zero-injection game overlay with a hardened `Enter / T / Y / U` chat gate (fixed `t` trigger key leaking into pinyin!).
+- **Standalone Windows Desktop Polish & Hardened Game Silence**:
+  - **Zero-Backspace Pre-Edit & Game Silence Gate**: Automatically stays 100% silent during combat (`WASD / QWER / 1234`) in Steam/PC games and wakes cleanly on `Enter` (or `Enter / T / Y / U`, with the `t` trigger leak completely fixed even in borderless games); AutoCAD/PS single-key commands pass through at `0.00 ms`.
+  - **1-Click Game Mode Toggle (`Ctrl + Alt + G`)**: Instant hotkey to switch/lock game silence mode directly from keyboard or tray menu.
   - **Native Windows System Tray Icon (`任务栏右下角系统托盘`)**: Clicking Minimize or `×` hides the control window cleanly into the Windows bottom-right system tray (with custom 3-state icons for Normal / Game Mode / Paused, left-click restore, and native right-click menu) just like standard IMEs.
 
 ---
@@ -57,13 +57,10 @@
 
 ## Quick Start / 快速上手
 
-### Option 1: All-in-One Windows Installer (Recommended — Native Shell + Game Mode)
-1. Download **`流韵输入法_FluxIME_v9.0_Windows一键安装版_2026-12-28.zip`** from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) and unzip to a permanent folder (e.g. `D:\FluxIME\`).
-2. Double-click **`Install_FluxIME.bat`**:
-   - Installs bundled official stable Weasel (`小狼毫 0.17.4`),
-   - Deploys the `流韵混输 (FluxIME)` Lua bridge, dark-teal rounded skin, and Rime Wanxiang 1.57M dict + `.gram`,
-   - Creates a Desktop shortcut and launches **`FluxIME.exe`** (minimize / click `×` to hide cleanly into the Windows bottom-right system tray).
-3. Press **`Win + Space`** to switch to **小狼毫 · 流韵混输 (FluxIME)** for native daily typing; press **`Ctrl + Alt + G`** whenever entering a borderless game to toggle **Game Zero-Injection Mode**!
+### Option 1: Portable Windows Build (Recommended — Unzip & Run)
+1. Download the Windows portable release package from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) and unzip to a local folder (e.g. `D:\FluxIME\`).
+2. Keep Windows input layout in standard **English (`ENG`)** and double-click **`FluxIME.exe`** (Run as Administrator if using inside elevated apps or Steam games).
+3. Minimize or click `×` to tuck it cleanly into the Windows bottom-right system tray — type Chinese, English, or mixed sentences directly with **zero `Shift` toggling**!
 
 ### Option 2: Run from Source (Python 3.10+)
 ```bash
@@ -73,17 +70,15 @@ pip install -r requirements.txt
 
 # 1. Download `onnx_v9_full_4L_int8_fp16.zip` from GitHub Releases and unzip into ./onnx_v9_full_4L/
 # 2. (Optional, recommended) Place librime `rime.dll` + amzxyz `rime-wanxiang` + `wanxiang-lts-zh-hans.gram` into ./rime_pack/
-# 3. (Optional) Deploy Weasel native shell bridge:
-powershell -ExecutionPolicy Bypass -File weasel_bridge\install_weasel_bridge.ps1
-# 4. Launch shared engine & game overlay:
+# 3. Launch FluxIME:
 python -m infer.tray_converter_v6
 ```
 
 ### Controls Cheat Sheet / 快捷键速查
 | Action | Default Shortcut |
 |---|---|
-| Daily native typing (Weasel shell) | `Win + Space` → **小狼毫 · 流韵混输**, `Space` / `Tab` / `1–7` commit, `-` / `=` page |
-| **1-Click Game Zero-Injection Mode** | **`Ctrl + Alt + G`** (or right-click bottom-right **FluxIME tray icon**) |
+| Commit top candidate / Page candidates | `Space` / `Tab` / `1–7` commit, `-` / `=` page (customizable in Settings tab) |
+| **Toggle Game Mode** | **`Ctrl + Alt + G`** (or right-click bottom-right **FluxIME tray icon**) |
 | Wake game chat inside combat silence | `Enter` (or `Enter / T / Y / U` in Settings; trigger letter never enters pinyin) |
 | Hide main window safely (no accidental quit) | Click Minimize or `×` → hides into Windows bottom-right system tray |
 | Force convert pre-existing text | `Alt + Q` (customizable in Settings tab) |
@@ -94,7 +89,7 @@ python -m infer.tray_converter_v6
 
 - [x] `v6`–`v7` 45M pure-CPU cased Seq2Seq (`0 MB VRAM`, `100%` pure-EN guard, zero-backspace pre-edit, game silence gate)
 - [x] `v8.0-Synergy` Lattice-Guided 45M + Rime Wanxiang billion-char `.gram` (`42 ms` CPU, `51.3%` on 3,871)
-- [x] `v9.0-Qwen4L` (**流韵输入法 · FluxIME**): `91.8M` Asymmetric Qwen2.5-4L Encoder + 2L Decoder (`117 MB` INT8+FP16, `66.8%` on 500-set, `62/65` & `97.6%` span protection on 100-case) + Official Weasel `<0.4ms` Named Pipe Native Shell + `Ctrl+Alt+G` 1-Click Game Mode
+- [x] `v9.0-Qwen4L` (**流韵输入法 · FluxIME**): `91.8M` Asymmetric Qwen2.5-4L Encoder + 2L Decoder (`117 MB` INT8+FP16, `66.8%` on 500-set, `62/65` & `97.6%` span protection on 100-case) + Native Windows System Tray + Hardened Game Silence Gate (`T`-fix)
 - [ ] **`v10` Architecture Roadmap** (targeting **`75–82%`** on 500-case mixed, **`75–82/100`** on 100-case edge protocol, **`91–95%`** clean pure Chinese, still **`< 100 ms` pure CPU & `0 MB` VRAM**):
   1. **14B+ Teacher Hard-Case Distillation (`14B 大模型定向蒸馏`)**: Distill `200k–500k` hard mixed-language, multi-turn context, long-tail proper noun, and physical QWERTY motor-typo cases using `Qwen2.5-14B/32B` (total cloud GPU cost ~`$2–$5` / `¥10–¥35`).
   2. **4-Bit (`INT4` / `MatMulNBits`) Quantization (`4-bit 量化提速扩容`)**: Fit a stronger **`120M–180M`** asymmetric pretrained backbone into **`~90–110 MB`** disk while speeding up CPU memory-bandwidth decoding.
@@ -111,4 +106,3 @@ python -m infer.tray_converter_v6
 - **Rime Runtime & Language Model** (optional runtime pack, not stored in Git history):
   - `librime` & `librime-octagram` — **BSD-3-Clause** ([rime/librime](https://github.com/rime/librime), [lotem/librime-octagram](https://github.com/lotem/librime-octagram))
   - `rime-wanxiang` dictionary & `RIME-LMDG` (`wanxiang-lts-zh-hans.gram`) — **CC-BY-4.0** by [amzxyz](https://github.com/amzxyz/RIME-LMDG)
-- **Official Unmodified Weasel Installer (`weasel-0.17.4.0-installer.exe`)** (bundled separately in the All-in-One release package as an independent native frontend communicating over Named Pipe IPC): **GPL-3.0** ([rime/weasel](https://github.com/rime/weasel)).
