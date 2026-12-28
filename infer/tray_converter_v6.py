@@ -251,7 +251,26 @@ class GUITHREADINFO(ctypes.Structure):
     ]
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+MONITOR_DEFAULTTONEAREST = 2
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+user32.MonitorFromPoint.restype = wintypes.HANDLE
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
 
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
 user32.SetWindowsHookExW.restype = wintypes.HHOOK
@@ -419,6 +438,47 @@ def _get_cursor_pos() -> Tuple[int, int]:
     return int(pt.x), int(pt.y)
 
 
+def _get_monitor_work_rect(x: int, y: int, fg_hwnd: int = 0) -> Tuple[int, int, int, int]:
+    """Return (left, top, right, bottom) work area of the monitor containing (x, y) (or fg_hwnd)."""
+    try:
+        hmon = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), MONITOR_DEFAULTTONEAREST)
+        if not hmon and fg_hwnd:
+            hmon = user32.MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST)
+        if hmon:
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                rc = mi.rcWork
+                return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+    except Exception:
+        pass
+    return 0, 0, 1920, 1080
+
+
+def _move_popup_win32(win: tk.Toplevel, x: int, y: int, w: int, h: int):
+    """Move & resize popup via Win32 SetWindowPos so negative multi-monitor coordinates work reliably."""
+    try:
+        win.geometry(f"{int(w)}x{int(h)}")
+        win.update_idletasks()
+        hwnd = win.winfo_id()
+        parent = user32.GetParent(hwnd)
+        target = parent if parent else hwnd
+        user32.SetWindowPos(
+            target,
+            HWND_TOPMOST,
+            int(x),
+            int(y),
+            int(w),
+            int(h),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    except Exception:
+        try:
+            win.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
+        except Exception:
+            pass
+
+
 def _get_caret_or_cursor_pos(fg_hwnd: int) -> Tuple[int, int]:
     try:
         if fg_hwnd:
@@ -430,17 +490,35 @@ def _get_caret_or_cursor_pos(fg_hwnd: int) -> Tuple[int, int]:
                 if gti.hwndCaret and (gti.rcCaret.right > gti.rcCaret.left or gti.rcCaret.bottom > gti.rcCaret.top):
                     pt = wintypes.POINT(gti.rcCaret.left, gti.rcCaret.bottom)
                     if user32.ClientToScreen(gti.hwndCaret, ctypes.byref(pt)):
-                        if pt.x > 0 or pt.y > 0:
+                        # Allow negative coords for secondary monitors positioned left/above primary!
+                        if pt.x != 0 or pt.y != 0:
                             return int(pt.x), int(pt.y) + 8
     except Exception:
         pass
     mx, my = _get_cursor_pos()
+    # If mouse was left on another monitor while typing in fg_hwnd via Alt+Tab, anchor to fg_hwnd's monitor!
+    try:
+        if fg_hwnd:
+            hm_fg = user32.MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST)
+            hm_pt = user32.MonitorFromPoint(wintypes.POINT(mx, my), MONITOR_DEFAULTTONEAREST)
+            if hm_fg and hm_pt and hm_fg != hm_pt:
+                rc = wintypes.RECT()
+                if user32.GetWindowRect(fg_hwnd, ctypes.byref(rc)):
+                    return int(rc.left + max(24, (rc.right - rc.left) // 4)), int(rc.top + max(60, (rc.bottom - rc.top) // 2))
+    except Exception:
+        pass
     return mx + 14, my + 24
 
 
 def _is_chinese_ime_composing(hwnd: int, lang_id: int) -> bool:
-    if lang_id == 0x0409:
+    """Return True whenever ANY non-English (e.g. 0x0804 Chinese) IME layout is selected,
+    even if that third-party IME is currently toggled to its English sub-mode!
+    FluxIME activates strictly on pure English (0x0409) keyboard layout to never conflict."""
+    if lang_id == 0x0409 or (lang_id & 0xFF) == 0x09:
         return False
+    # Any Chinese (0x0804 / 0x0404 / 0x0C04) or CJK IME layout selected -> yield completely!
+    if (lang_id & 0xFF) in (0x04, 0x11, 0x12):
+        return True
     try:
         ime_hwnd = imm32.ImmGetDefaultIMEWnd(hwnd)
         if not ime_hwnd:
@@ -449,15 +527,7 @@ def _is_chinese_ime_composing(hwnd: int, lang_id: int) -> bool:
         ok1 = user32.SendMessageTimeoutW(
             ime_hwnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0, 0x0002, 35, ctypes.byref(open_st)
         )
-        if not ok1 or int(open_st.value) == 0:
-            return False
-        conv_mode = ctypes.c_size_t(0)
-        ok2 = user32.SendMessageTimeoutW(
-            ime_hwnd, WM_IME_CONTROL, IMC_GETCONVERSIONMODE, 0, 0x0002, 35, ctypes.byref(conv_mode)
-        )
-        if ok2:
-            return bool(int(conv_mode.value) & 0x0001)
-        return True
+        return bool(ok1 and int(open_st.value) != 0)
     except Exception:
         return False
 
@@ -1258,18 +1328,24 @@ class LiveOverlayIME:
             self.popup.deiconify()
             self.popup.update_idletasks()
             cx, cy = _get_caret_or_cursor_pos(fg_hwnd)
-            sw, sh = self.popup.winfo_screenwidth(), self.popup.winfo_screenheight()
-            x = min(max(10, cx), max(10, sw - w - 16))
-            y = min(max(10, cy), max(10, sh - h - 56))
-            self.popup.geometry(f"{w}x{h}+{x}+{y}")
+            ml, mt, mr, mb = _get_monitor_work_rect(cx, cy, fg_hwnd)
+            x = min(max(ml + 10, cx), max(ml + 10, mr - w - 12))
+            if cy + h + 12 > mb:
+                # Near bottom edge of this monitor: flip cleanly above the caret
+                y = max(mt + 10, cy - h - 36)
+            else:
+                y = max(mt + 10, cy)
+            self._popup_pos = (x, y)
+            _move_popup_win32(self.popup, x, y, w, h)
             _apply_win11_noactivate_rounded(self.popup)
             self.popup_visible = True
         else:
-            sw = self.popup.winfo_screenwidth()
-            cur_x = self.popup.winfo_x()
-            cur_y = self.popup.winfo_y()
-            x = min(cur_x, max(10, sw - w - 16))
-            self.popup.geometry(f"{w}x{h}+{x}+{cur_y}")
+            cur_x, cur_y = getattr(self, "_popup_pos", (self.popup.winfo_x(), self.popup.winfo_y()))
+            ml, mt, mr, mb = _get_monitor_work_rect(cur_x, cur_y, fg_hwnd)
+            x = min(max(ml + 10, cur_x), max(ml + 10, mr - w - 12))
+            y = min(max(mt + 10, cur_y), max(mt + 10, mb - h - 12))
+            self._popup_pos = (x, y)
+            _move_popup_win32(self.popup, x, y, w, h)
 
     def _turn_page(self, delta_pages: int):
         if not self.popup_visible or not self.all_choices:
