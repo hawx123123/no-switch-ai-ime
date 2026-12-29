@@ -362,22 +362,90 @@ def _set_below_normal():
 
 
 _SINGLE_INSTANCE_MUTEX = None
+_BRIDGE_MUTEX = None
+_STOP_BRIDGE_EVENT = None
+_STOP_BRIDGE_EVENT_NAME = "Local\\FluxIME_StopBridge_v12"
 
 
-def _acquire_single_instance_mutex(name: str = "Local\\FluxIME_SingleInstance_v11") -> bool:
-    """Prevent duplicate FluxIME backend/tray instances from ever coexisting."""
-    global _SINGLE_INSTANCE_MUTEX
+def _create_named_mutex(name: str):
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    h = k32.CreateMutexW(None, False, name)
+    err = ctypes.get_last_error()
+    return h, err
+
+
+def _signal_stop_bridge_and_wait(timeout_s: float = 2.5) -> None:
+    """Ask any headless `--bridge-only` daemon to exit cleanly so the GUI/Portable Assistant can take over."""
     try:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-        k32.CreateMutexW.restype = wintypes.HANDLE
-        h = k32.CreateMutexW(None, False, name)
-        err = ctypes.get_last_error()
-        if err == 183:  # ERROR_ALREADY_EXISTS
-            if h:
-                k32.CloseHandle(h)
+        k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.OpenEventW.restype = wintypes.HANDLE
+        k32.SetEvent.argtypes = [wintypes.HANDLE]
+        k32.SetEvent.restype = wintypes.BOOL
+        EVENT_MODIFY_STATE = 0x0002
+        ev = k32.OpenEventW(EVENT_MODIFY_STATE, False, _STOP_BRIDGE_EVENT_NAME)
+        if ev:
+            k32.SetEvent(ev)
+            k32.CloseHandle(ev)
+            # Wait briefly for headless bridge to release the backend mutex
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                h, err = _create_named_mutex("Local\\FluxIME_Backend_v12")
+                if err != 183:
+                    if h:
+                        k32.CloseHandle(h)
+                    break
+                if h:
+                    k32.CloseHandle(h)
+                time.sleep(0.1)
+    except Exception:
+        pass
+
+
+def _acquire_single_instance_mutex(is_bridge_only: bool = False) -> bool:
+    """Split Backend vs TrayUI single-instance lock with graceful takeover (NEVER silently fail on old bridge!)."""
+    global _SINGLE_INSTANCE_MUTEX, _BRIDGE_MUTEX, _STOP_BRIDGE_EVENT
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if is_bridge_only:
+            # Do not start a headless bridge if a GUI or another bridge already holds Backend
+            h_b, err_b = _create_named_mutex("Local\\FluxIME_Backend_v12")
+            if err_b == 183:
+                if h_b:
+                    k32.CloseHandle(h_b)
+                return False
+            _BRIDGE_MUTEX = h_b
+            k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+            k32.CreateEventW.restype = wintypes.HANDLE
+            _STOP_BRIDGE_EVENT = k32.CreateEventW(None, True, False, _STOP_BRIDGE_EVENT_NAME)
+            return True
+
+        # GUI / Portable Assistant launch:
+        h_ui, err_ui = _create_named_mutex("Local\\FluxIME_TrayUI_v12")
+        if err_ui == 183:
+            if h_ui:
+                k32.CloseHandle(h_ui)
+            try:
+                user32.MessageBoxW(
+                    None,
+                    "流韵输入法 · FluxIME 已在运行中。\n请查看任务栏右下角托盘图标（或点击 ^ 展开隐藏图标）即可唤醒主界面。",
+                    "流韵输入法 · FluxIME",
+                    0x00000040,  # MB_ICONINFORMATION
+                )
+            except Exception:
+                pass
             return False
-        _SINGLE_INSTANCE_MUTEX = h
+        _SINGLE_INSTANCE_MUTEX = h_ui
+
+        # Gracefully take over if a headless `--bridge-only` daemon holds the backend lock!
+        _signal_stop_bridge_and_wait(timeout_s=2.5)
+        h_b, err_b = _create_named_mutex("Local\\FluxIME_Backend_v12")
+        if err_b != 183:
+            _BRIDGE_MUTEX = h_b
+        elif h_b:
+            k32.CloseHandle(h_b)
         return True
     except Exception:
         return True
@@ -748,7 +816,7 @@ _RE_PURE_HANZI_SEG = re.compile(r"^[\u4e00-\u9fff]+$")
 
 
 def _segment_pinyin_syllables(py_str: str) -> List[str]:
-    """Segment a clean lowercase pinyin string (e.g. 'liuyun' or 'liu yun') into Mandarin syllables
+    """Segment a clean lowercase pinyin string (e.g. 'liuyun' or 'zhi yi') into Mandarin syllables
     using DP preferring the fewest (longest valid) syllables."""
     s = (py_str or "").strip().lower()
     if not s or not s.isascii():
@@ -2265,7 +2333,7 @@ class LiveOverlayIME:
                         merged = clean_1
 
                     elif len(syls_c) == 2 and route != "L0_EN_LOCK" and hasattr(self._rime_engine, "decode_pinyin_all"):
-                        # 2-syllable clean pure pinyin (e.g. `zuka`, `liuyun`, `nihao`):
+                        # 2-syllable clean pure pinyin (e.g. `zuka`, `liuyun`, `liuyun`, `nihao`):
                         # Filter neural beam to strictly phonetically valid 2-char words (zero `足看`/`3 之一` noise!),
                         # surface top exact 2-char words, then place first-syllable single chars (`租`, `知`) early
                         # so users can compose custom words in 1-2 page flips!
@@ -2293,7 +2361,7 @@ class LiveOverlayIME:
                             if rw not in seen_2:
                                 seen_2.add(rw)
                                 clean_2.append(rw)
-                        # 3) First-syllable single Hanzi right after top words (Pages 1-3: `租` on Page 1 for `zuka`, `流` on Page 1 for `liuyun`!)
+                        # 3) First-syllable single Hanzi right after top words (Pages 1-3: `租` on Page 1 for `zuka`, `知` on Page 3 for `liuyun`!)
                         for fc in s1_chars[:70]:
                             if fc and len(fc) == 1 and fc not in seen_2:
                                 seen_2.add(fc)
@@ -2482,7 +2550,7 @@ class LiveOverlayIME:
                 idx_zero = 0
             chosen = self.all_choices[idx_zero]
 
-            # ---- Prefix-Commit Partial Word Composition (e.g. `liuyun` -> pick `流` -> keep `yun` -> pick `韵` -> `流韵` + auto-learn!) ----
+            # ---- Prefix-Commit Partial Word Composition (e.g. `liuyun` -> pick `知` -> keep `yi` -> pick `意` -> `流韵` + auto-learn!) ----
             if (
                 was_preedit
                 and chosen
@@ -2713,7 +2781,7 @@ def main():
         return
 
     if "--self-test" not in sys.argv:
-        if not _acquire_single_instance_mutex():
+        if not _acquire_single_instance_mutex(is_bridge_only=("--bridge-only" in sys.argv)):
             return
 
     if "--bridge-only" in sys.argv:
@@ -2733,8 +2801,16 @@ def main():
             except Exception:
                 pass
         try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
             while not stop_ev.is_set():
-                stop_ev.wait(1.0)
+                if _STOP_BRIDGE_EVENT:
+                    # Wait 250ms on takeover event; exit cleanly when GUI/Portable Assistant requests takeover!
+                    if k32.WaitForSingleObject(_STOP_BRIDGE_EVENT, 250) == 0:
+                        break
+                else:
+                    stop_ev.wait(0.5)
         finally:
             try:
                 srv.stop()
@@ -2743,6 +2819,11 @@ def main():
             if rime is not None:
                 try:
                     rime.close()
+                except Exception:
+                    pass
+            if _BRIDGE_MUTEX:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(_BRIDGE_MUTEX)
                 except Exception:
                     pass
         return

@@ -19,11 +19,13 @@ import numpy as np
 import onnxruntime as ort
 
 from common.cased_wp import CasedWordPieceTokenizer
+from common.domain_lexicon import DomainLexiconManager
 from common.jianpin_index import JianpinIdiomPoetryIndex
-from common.l0_guard import check_l0_passthrough
+from common.l0_guard import CODE_KEYWORDS, STRONG_EN_WORDS, check_l0_passthrough
 from common.norm_eval import is_hallucination
 from common.tokenizers import BOS_ID, EOS_ID, DecoderTokenizer, EncoderTokenizer
 from common.v9_tokenizer import V9SpanAwareEncoderTokenizer
+from wordfreq import zipf_frequency
 try:
     from infer.charlm_pinyin_decoder import V11CharLMPinyinDecoder, segment_pinyin_flexible
 except Exception:
@@ -64,24 +66,94 @@ def _log_softmax(x: np.ndarray) -> np.ndarray:
     return y - np.log(np.sum(np.exp(y), axis=-1, keepdims=True) + 1e-12)
 
 
-def _classify_charlm_route(text: str, charlm) -> str:
-    """Classify pure lowercase pinyin for Dual-Track v11 CharLM routing:
-      - 'FULL': 100% valid full-syllable Mandarin pinyin (len >= 4, zero typos/English)
-      - 'PARTIAL_JP': mixed full-syllable + initial-letter partial jianpin (e.g. `nihaowsm`, `wojtqchifan`)
-      - '': route to v9.0-4L Seq2Seq (1-syl short words, mixed ZH+EN, CLI, code, physical typos)
-    """
-    s = (text or "").strip()
-    if len(s) < 4 or len(s) > 120:
-        return ""
-    if not s.isascii() or not s.islower():
-        return ""
-    if not all(("a" <= ch <= "z") or ch in (" ", "'") for ch in s):
-        return ""
-    parts = [p for p in re.split(r"[\s']+", s) if p]
-    if not parts:
-        return ""
-    vp = charlm.valid_pinyin
-    all_full = True
+_ZH_PUNCT_MAP = {",": "，", ".": "。", "?": "？", "!": "！", ";": "；", ":": "："}
+_RE_ZH_CLAUSE_SPLIT = re.compile(r"([,\.\?!;:])")
+
+# Curated display casing for high-frequency glued English/tech/brand terms embedded in Chinese pinyin
+# (e.g. `xiufubug` -> `修复 bug`, `kanpdf` -> `看 PDF`, `woyongpythonxiedaima` -> `我用 Python 写代码`)
+_GLUED_EN_DISPLAY: Dict[str, str] = {
+    "bug": "bug", "bugs": "bugs", "app": "App", "api": "API", "sdk": "SDK", "sql": "SQL",
+    "pdf": "PDF", "ppt": "PPT", "doc": "Word", "docx": "docx", "xlsx": "xlsx", "csv": "CSV",
+    "word": "Word", "excel": "Excel", "email": "email", "mail": "mail", "wifi": "Wi-Fi",
+    "cpu": "CPU", "gpu": "GPU", "ram": "RAM", "vram": "VRAM", "ssd": "SSD", "hdd": "HDD",
+    "usb": "USB", "hdmi": "HDMI", "vpn": "VPN", "dns": "DNS", "cdn": "CDN", "ssh": "SSH",
+    "http": "HTTP", "https": "HTTPS", "html": "HTML", "css": "CSS", "json": "JSON", "yaml": "YAML",
+    "xml": "XML", "git": "Git", "github": "GitHub", "gitlab": "GitLab", "docker": "Docker",
+    "linux": "Linux", "windows": "Windows", "macos": "macOS", "ios": "iOS", "android": "Android",
+    "python": "Python", "pytorch": "PyTorch", "onnx": "ONNX", "cuda": "CUDA", "rust": "Rust",
+    "java": "Java", "golang": "Go", "node": "Node", "react": "React", "vue": "Vue",
+    "vscode": "VS Code", "cursor": "Cursor", "figma": "Figma", "notion": "Notion", "slack": "Slack",
+    "discord": "Discord", "chrome": "Chrome", "edge": "Edge", "safari": "Safari", "steam": "Steam",
+    "wechat": "WeChat", "youtube": "YouTube", "netflix": "Netflix", "spotify": "Spotify",
+    "starbucks": "Starbucks", "iphone": "iPhone", "ipad": "iPad", "macbook": "MacBook",
+    "chatgpt": "ChatGPT", "openai": "OpenAI", "claude": "Claude", "gemini": "Gemini",
+    "deepseek": "DeepSeek", "copilot": "Copilot", "ollama": "Ollama", "comfyui": "ComfyUI",
+    "blender": "Blender", "autocad": "AutoCAD", "cad": "CAD", "photoshop": "Photoshop",
+    "exe": "EXE", "zip": "ZIP", "png": "PNG", "jpg": "JPG", "mp4": "MP4", "mp3": "MP3",
+    "vip": "VIP", "kfc": "KFC", "llm": "LLM", "rag": "RAG", "tsf": "TSF", "ime": "IME",
+    "ui": "UI", "ux": "UX", "pr": "PR", "ok": "OK", "pc": "PC", "ps": "PS", "ae": "AE",
+    "fps": "FPS", "dpi": "DPI", "rgb": "RGB", "hdr": "HDR", "cli": "CLI", "ide": "IDE",
+    "log": "log", "url": "URL", "jwt": "JWT", "tls": "TLS", "ssl": "SSL", "tcp": "TCP",
+    "udp": "UDP", "ip": "IP", "mac": "Mac", "web": "Web", "code": "code", "test": "test",
+    "demo": "demo", "chat": "chat", "link": "link", "file": "file", "push": "push", "pull": "pull",
+}
+
+
+def _find_glued_en_split(s: str, vp: set) -> Optional[Tuple[str, str, str]]:
+    """Detect a single non-pinyin English/tech word embedded inside a glued lowercase Chinese pinyin string
+    (e.g. `xiufubug` -> (`xiufu`, `bug`, ``), `woyongpythonxiedaima` -> (`woyong`, `Python`, `xiedaima`)).
+    Strictly requires `left` and `right` (when non-empty) to be 100% valid full-syllable Chinese pinyin!"""
+    if " " in s or "'" in s or len(s) < 5 or not s.isalpha():
+        return None
+    n = len(s)
+    # Precompute forward/backward full-pinyin reachability on `s`
+    fwd = [False] * (n + 1)
+    fwd[0] = True
+    for i in range(n):
+        if not fwd[i]:
+            continue
+        for j in range(i + 1, min(n, i + 6) + 1):
+            if s[i:j] in vp:
+                fwd[j] = True
+    bwd = [False] * (n + 1)
+    bwd[n] = True
+    for i in range(n - 1, -1, -1):
+        for j in range(min(n, i + 6), i, -1):
+            if s[i:j] in vp and bwd[j]:
+                bwd[i] = True
+                break
+
+    best: Optional[Tuple[int, str, str, str]] = None  # (score_len, left, disp_en, right)
+    for i in range(n):
+        if not fwd[i]:
+            continue
+        for j in range(min(n, i + 14), i + 1, -1):
+            if not bwd[j]:
+                continue
+            if i == 0 and j == n:
+                continue  # Full string is pure EN, not glued ZH+EN
+            sub = s[i:j]
+            # Must NOT be a valid full-pinyin sequence itself (prevents splitting `fangan`/`beijing`!)
+            if _is_full_pinyin_parts([sub], vp):
+                continue
+            disp = _GLUED_EN_DISPLAY.get(sub)
+            if disp is None:
+                if len(sub) >= 3 and (sub in CODE_KEYWORDS or zipf_frequency(sub, "en", wordlist="small") >= 3.8):
+                    disp = sub
+                else:
+                    continue
+            # Require at least 2 chars of Chinese pinyin around the English word
+            if (i + (n - j)) < 2:
+                continue
+            cand = (len(sub), s[:i], disp, s[j:])
+            if best is None or cand[0] > best[0]:
+                best = cand
+    if best is None:
+        return None
+    return (best[1], best[2], best[3])
+
+
+def _is_full_pinyin_parts(parts: List[str], vp: set) -> bool:
     for part in parts:
         n = len(part)
         can = [False] * (n + 1)
@@ -92,20 +164,98 @@ def _classify_charlm_route(text: str, charlm) -> str:
                     can[i] = True
                     break
         if not can[0]:
-            all_full = False
-            break
+            return False
+    return True
+
+
+def _looks_english_token(tok: str) -> bool:
+    if tok in STRONG_EN_WORDS or tok in CODE_KEYWORDS:
+        return True
+    if len(tok) >= 2:
+        zf = zipf_frequency(tok, "en", wordlist="small")
+        if (len(tok) >= 3 and zf >= 2.5) or (len(tok) == 2 and zf >= 4.0):
+            return True
+    return False
+
+
+def _classify_charlm_route(text: str, charlm) -> str:
+    """Classify pure lowercase pinyin for Dual-Track v11/v12 CharLM routing:
+      - 'FULL': 100% valid full-syllable Mandarin pinyin (len >= 4, zero typos/English)
+      - 'FULL_PUNCT': multi-clause 100% valid full-syllable Mandarin pinyin separated by `, . ? ! ; :`
+      - 'PARTIAL_JP': mixed full-syllable + initial-letter partial jianpin (e.g. `nihaowsm`, `wojtqchifan`)
+      - 'FUZZY': clean pure-ZH sentence with a single localized 1-edit typo island (`jintain`, `zhogguo`)
+      - '': route to fallback Seq2Seq (1-syl short words, mixed ZH+EN, CLI, code, heavy typos)
+    """
+    s = (text or "").strip()
+    if len(s) < 4 or len(s) > 140:
+        return ""
+    if not s.isascii() or not s.islower():
+        return ""
+    vp = charlm.valid_pinyin
+
+    # Punctuated pure-Chinese clauses (e.g. `woquxianlvyou,shunbiankankanbingmayong`)
+    if any(ch in _ZH_PUNCT_MAP for ch in s):
+        if not all(("a" <= ch <= "z") or ch in (" ", "'", ",", ".", "?", "!", ";", ":") for ch in s):
+            return ""
+        chunks = [c.strip() for c in _RE_ZH_CLAUSE_SPLIT.split(s)]
+        alpha_clauses = [c for c in chunks if c and c not in _ZH_PUNCT_MAP]
+        if not alpha_clauses:
+            return ""
+        total_alpha = 0
+        for cl in alpha_clauses:
+            pts = [p for p in re.split(r"[\s']+", cl) if p]
+            if not pts or not _is_full_pinyin_parts(pts, vp):
+                return ""
+            # Guard against English sentences with commas (e.g. `he can, she can`)
+            if all(_looks_english_token(p) for p in pts):
+                return ""
+            total_alpha += sum(len(p) for p in pts)
+        return "FULL_PUNCT" if total_alpha >= 4 else ""
+
+    if not all(("a" <= ch <= "z") or ch in (" ", "'") for ch in s):
+        return ""
+    parts = [p for p in re.split(r"[\s']+", s) if p]
+    if not parts:
+        return ""
+    all_full = _is_full_pinyin_parts(parts, vp)
     if all_full:
         # 1-syllable inputs (`zu`, `zhi`, `ni`) are better served by Rime 105-char single-char recall + v9
         if len(parts) == 1 and parts[0] in vp and len(parts[0]) <= 5:
             return ""
+        # Guard against multi-word pure English collision phrases (`he can fan`)
+        if len(parts) >= 2 and all(_looks_english_token(p) for p in parts):
+            return ""
         return "FULL"
-    # Mixed partial jianpin check (`nihaowsm`, `wojtqchifan`): >= 5 chars, >= 1 full multi-char syllable + >= 2 initials, no typos
-    if len(s) >= 5 and segment_pinyin_flexible is not None:
+
+    # Never hijack real English words (`hello`, `world`, `docker`, `discord`, `market`) into PARTIAL_JP or FUZZY!
+    if any(_looks_english_token(p) for p in parts):
+        return ""
+
+    # If user's personal/domain lexicon covers a mixed-word span inside `s` (e.g. `woyongcursorbianjiqi`),
+    # let CharLM's Lattice Shortcut DAG try exact+shortcut reachability!
+    if getattr(charlm, "lexicon", None) is not None and charlm.lexicon.total_entries > 0:
+        tot_l, test_edges = charlm._build_dag_edges(s, allow_fuzzy=False, use_lexicon=True)
+        if tot_l > 0 and test_edges and any(e[4] is not None for row in test_edges for e in row):
+            return "FULL"
+
+    # Glued Chinese+English detection (`xiufubug`, `gaibug`, `kanpdf`, `daexcel`, `woyongpythonxiedaima`)
+    # MUST run BEFORE PARTIAL_JP so `xiufubug` (`xiu+fu+bu+g`) is NEVER hijacked as pure-Chinese `修复不过`!
+    if _find_glued_en_split(s, vp) is not None:
+        return "GLUED_MIX"
+
+    # Surgical 1-edit localized fuzzy-island check (`jintain`, `zhogguo`, `womingtianqushaghai`)
+    if hasattr(charlm, "can_fuzzy_repair") and len(s) >= 6:
+        if charlm.can_fuzzy_repair(s):
+            return "FUZZY"
+
+    # Mixed partial jianpin check (`nihaowsm`, `wojtqchifan`): require >= 6 chars and >= 2 full multi-char syllables
+    # (prevents English/typo strings like `hello`=`he+l+l+o` from ever triggering PARTIAL_JP!)
+    if len(s) >= 6 and segment_pinyin_flexible is not None:
         segs = segment_pinyin_flexible(s, valid_pinyin=vp)
         if segs and len(segs) >= 3:
             n_full = sum(1 for tok, is_f in segs if is_f and len(tok) >= 2)
             n_init = sum(1 for _, is_f in segs if not is_f)
-            if n_full >= 1 and n_init >= 1 and (n_full + n_init) == len(segs):
+            if n_full >= 2 and n_init >= 1 and (n_full + n_init) == len(segs):
                 return "PARTIAL_JP"
     return ""
 
@@ -124,6 +274,7 @@ class EngineV3:
         enable_jianpin: bool = True,
         charlm_decoder=None,
         enable_charlm: bool = True,
+        domain_lexicon=None,
     ):
         self.onnx_dir = Path(onnx_dir)
         self.is_v9 = (self.onnx_dir / "v9_model_config.json").exists()
@@ -155,6 +306,18 @@ class EngineV3:
                     except Exception:
                         self.jianpin_index = None
                     break
+        self.domain_lexicon = domain_lexicon
+        if self.domain_lexicon is None:
+            for cand_dicts in (
+                self.onnx_dir.parent / "dicts",
+                Path(__file__).resolve().parents[1] / "dicts",
+            ):
+                if cand_dicts.exists() and cand_dicts.is_dir():
+                    try:
+                        self.domain_lexicon = DomainLexiconManager(cand_dicts)
+                    except Exception:
+                        self.domain_lexicon = None
+                    break
         self.charlm_decoder = charlm_decoder
         if self.charlm_decoder is None and enable_charlm and V11CharLMPinyinDecoder is not None:
             for cand_clm in (
@@ -164,7 +327,9 @@ class EngineV3:
             ):
                 if (cand_clm / "v11_charlm_int8.onnx").exists() and (cand_clm / "v11_char_vocab_8192.json").exists():
                     try:
-                        self.charlm_decoder = V11CharLMPinyinDecoder(cand_clm, num_threads=num_threads)
+                        self.charlm_decoder = V11CharLMPinyinDecoder(
+                            cand_clm, num_threads=num_threads, lexicon=self.domain_lexicon
+                        )
                     except Exception:
                         self.charlm_decoder = None
                     break
@@ -454,15 +619,139 @@ class EngineV3:
             elif jp_mode == "SECONDARY" and jp_cands:
                 jp_secondary = jp_cands
 
-        # 1.8 Dual-Track v11 CharLM Pure-ZH & Partial-Jianpin Route (66 MB INT8, ZERO .gram!)
-        # Keep double-space noisy/typo streams on typo-tolerant v9.0-4L; route clean glued/spaced pinyin to v11 CharLM!
+        # 1.8 Dual-Track v11/v12 CharLM Pure-ZH, Punctuated-ZH, Surgical-Fuzzy & Partial-Jianpin Route (ZERO .gram!)
+        # Keep double-space noisy/typo streams on typo-tolerant v9.0-4L; route clean/punctuated/1-edit pinyin to CharLM!
         norm_in = normalize_neural_input(raw_input)
         if self.charlm_decoder is not None and ("  " not in raw_input):
             clm_kind = _classify_charlm_route(norm_in, self.charlm_decoder)
-            if clm_kind:
-                clm_beam = max(5, min(bs, 6)) if clm_kind == "FULL" else max(6, min(bs, 8))
+            if clm_kind == "GLUED_MIX":
+                sp = _find_glued_en_split(norm_in, self.charlm_decoder.valid_pinyin)
+                if sp is not None:
+                    left_py, disp_en, right_py = sp
+                    left_cands: List[str] = [""]
+                    if left_py:
+                        lr, _ = self.charlm_decoder.decode_pinyin_beam(
+                            left_py, context=context, beam_size=max(4, min(bs, 5)), eos_w=0.0, cancel_fn=cancel_fn
+                        )
+                        if cancel_fn is not None and cancel_fn():
+                            return {
+                                "pred": raw_input,
+                                "candidates": [raw_input],
+                                "route": "CANCELLED",
+                                "reason": "preempted_by_newer_keystroke",
+                                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                "cache_hit": False,
+                                "cancelled": True,
+                            }
+                        if lr:
+                            left_cands = [t for t, _ in lr[:3] if t] or [""]
+                    cands_out: List[str] = []
+                    if right_py:
+                        top_left = left_cands[0]
+                        mid_ctx = (context + (top_left + " " if top_left else "") + disp_en + " ")[-188:]
+                        rr, _ = self.charlm_decoder.decode_pinyin_beam(
+                            right_py, context=mid_ctx, beam_size=max(4, min(bs, 5)), eos_w=0.0, cancel_fn=cancel_fn
+                        )
+                        if cancel_fn is not None and cancel_fn():
+                            return {
+                                "pred": raw_input,
+                                "candidates": [raw_input],
+                                "route": "CANCELLED",
+                                "reason": "preempted_by_newer_keystroke",
+                                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                "cache_hit": False,
+                                "cancelled": True,
+                            }
+                        right_cands = [t for t, _ in rr[:3] if t] if rr else [""]
+                        for lc in left_cands[:2]:
+                            for rc in right_cands[:2]:
+                                sp_v = f"{lc} {disp_en} {rc}".strip()
+                                tight_v = f"{lc}{disp_en}{rc}".strip()
+                                for v in (sp_v, tight_v):
+                                    if v and v not in cands_out:
+                                        cands_out.append(v)
+                    else:
+                        for lc in left_cands[:3]:
+                            tight_v = f"{lc}{disp_en}".strip()
+                            sp_v = f"{lc} {disp_en}".strip()
+                            for v in (sp_v, tight_v):
+                                if v and v not in cands_out:
+                                    cands_out.append(v)
+                    if raw_input not in cands_out:
+                        cands_out.append(raw_input)
+                    if cands_out:
+                        res = {
+                            "pred": cands_out[0],
+                            "candidates": cands_out[: max(6, bs)],
+                            "route": "L2_V11_CHARLM_GLUED_MIX",
+                            "reason": "v11_charlm_glued_zh_en",
+                            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            "cache_hit": False,
+                        }
+                        if use_cache:
+                            self._put_cache(cache_key, res)
+                        return res
+            elif clm_kind == "FULL_PUNCT":
+                chunks = _RE_ZH_CLAUSE_SPLIT.split(norm_in)
+                cur_ctx = context
+                out_pieces: List[str] = []
+                cancelled_mid = False
+                for ch_tok in chunks:
+                    t_strip = ch_tok.strip()
+                    if not t_strip:
+                        continue
+                    if t_strip in _ZH_PUNCT_MAP:
+                        zh_p = _ZH_PUNCT_MAP[t_strip]
+                        out_pieces.append(zh_p)
+                        cur_ctx = (cur_ctx + zh_p)[-188:]
+                    else:
+                        sub_res, _ = self.charlm_decoder.decode_pinyin_beam(
+                            t_strip, context=cur_ctx, beam_size=max(5, min(bs, 6)), eos_w=0.0, cancel_fn=cancel_fn
+                        )
+                        if cancel_fn is not None and cancel_fn():
+                            cancelled_mid = True
+                            break
+                        if not sub_res:
+                            out_pieces = []
+                            break
+                        top_cl = sub_res[0][0]
+                        out_pieces.append(top_cl)
+                        cur_ctx = (cur_ctx + top_cl)[-188:]
+                if cancelled_mid:
+                    return {
+                        "pred": raw_input,
+                        "candidates": [raw_input],
+                        "route": "CANCELLED",
+                        "reason": "preempted_by_newer_keystroke",
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "cache_hit": False,
+                        "cancelled": True,
+                    }
+                if out_pieces:
+                    joined = "".join(out_pieces)
+                    cands_out = [joined]
+                    if raw_input not in cands_out:
+                        cands_out.append(raw_input)
+                    res = {
+                        "pred": joined,
+                        "candidates": cands_out,
+                        "route": "L2_V11_CHARLM_DAG",
+                        "reason": "v11_charlm_full_punct",
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "cache_hit": False,
+                    }
+                    if use_cache:
+                        self._put_cache(cache_key, res)
+                    return res
+            elif clm_kind:
+                clm_beam = max(5, min(bs, 6)) if clm_kind in ("FULL", "FUZZY") else max(6, min(bs, 8))
                 clm_res, _ = self.charlm_decoder.decode_pinyin_beam(
-                    norm_in, context=context, beam_size=clm_beam, eos_w=0.0, cancel_fn=cancel_fn
+                    norm_in,
+                    context=context,
+                    beam_size=clm_beam,
+                    eos_w=0.0,
+                    cancel_fn=cancel_fn,
+                    allow_fuzzy=(clm_kind == "FUZZY"),
                 )
                 if cancel_fn is not None and cancel_fn():
                     return {
@@ -481,10 +770,15 @@ class EngineV3:
                             cands_out.append(js)
                     if raw_input not in cands_out:
                         cands_out.append(raw_input)
+                    route_tag = (
+                        "L2_V11_CHARLM_DAG"
+                        if clm_kind == "FULL"
+                        else ("L2_V11_CHARLM_FUZZY" if clm_kind == "FUZZY" else "L2_V11_CHARLM_PARTIAL_JP")
+                    )
                     res = {
                         "pred": cands_out[0],
                         "candidates": cands_out,
-                        "route": "L2_V11_CHARLM_DAG" if clm_kind == "FULL" else "L2_V11_CHARLM_PARTIAL_JP",
+                        "route": route_tag,
                         "reason": f"v11_charlm_{clm_kind.lower()}",
                         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                         "cache_hit": False,
