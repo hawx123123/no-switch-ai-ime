@@ -48,7 +48,6 @@ except Exception:
     except Exception:
         pass
 
-import jieba
 from common.case_postproc import clean_cjk_stray_spaces, normalize_mixed_proper_nouns
 from common.en_complete import EnglishWordPredictor
 from common.l0_guard import VALID_PINYIN
@@ -65,7 +64,7 @@ try:
 except Exception:
     RimeOctagramEngine = None  # type: ignore
 
-jieba.setLogLevel(20)
+# Zero-jieba lean startup (saves ~65 MB RAM!)
 
 # Win32 constants
 WH_KEYBOARD_LL = 13
@@ -1545,7 +1544,6 @@ class LiveOverlayIME:
     def _load_async(self):
         def _w():
             t0 = time.perf_counter()
-            jieba.initialize()
             rime = _locate_rime_engine()
             eng = EngineV3(self.onnx_dir, num_threads=4, beam_size=14, rime_engine=rime, rime_pure_zh_bonus=3.5)
             eng.predict("bupian", context="", beam_size=14, use_cache=False)
@@ -2205,17 +2203,19 @@ class LiveOverlayIME:
                 seen2.add(x)
                 merged.append(x)
 
-        # Add clean prefix decompositions for extra paging choices (e.g. 我把动画加 -> 我把 / 我)
+        # Add clean prefix decompositions for extra paging choices (e.g. 我把动画加 -> 我把 / 我把动 / 我, zero-RAM!)
         if route != "L0_EN_LOCK" and has_cjk(top1):
-            words = [w for w in jieba.lcut(top1) if w.strip()]
-            if len(words) >= 2:
-                for piece in (words[0], "".join(words[:2]), top1[0]):
-                    if piece and piece != top1 and piece not in seen2 and len(piece) <= 12:
-                        seen2.add(piece)
-                        merged.append(piece)
-            elif len(top1) >= 2 and top1[0] not in seen2:
-                seen2.add(top1[0])
-                merged.append(top1[0])
+            pieces: List[str] = []
+            if len(top1) >= 4:
+                pieces.extend([top1[:2], top1[:4], top1[:3], top1[0]])
+            elif len(top1) == 3:
+                pieces.extend([top1[:2], top1[0]])
+            elif len(top1) == 2:
+                pieces.append(top1[0])
+            for piece in pieces:
+                if piece and piece != top1 and piece not in seen2 and len(piece) <= 12:
+                    seen2.add(piece)
+                    merged.append(piece)
 
         # Full multi-page dictionary homophone & single-character recall (up to 15 pages = 105 candidates!)
         # With strict phonetic validation for 1-syllable (`zu` -> 组/足/族/租/祖/阻) and 2-syllable (`zuka`/`liuyun`)
@@ -2265,7 +2265,7 @@ class LiveOverlayIME:
                         merged = clean_1
 
                     elif len(syls_c) == 2 and route != "L0_EN_LOCK" and hasattr(self._rime_engine, "decode_pinyin_all"):
-                        # 2-syllable clean pure pinyin (e.g. `zuka`, `liuyun`, `liuyun`, `nihao`):
+                        # 2-syllable clean pure pinyin (e.g. `zuka`, `liuyun`, `nihao`):
                         # Filter neural beam to strictly phonetically valid 2-char words (zero `足看`/`3 之一` noise!),
                         # surface top exact 2-char words, then place first-syllable single chars (`租`, `知`) early
                         # so users can compose custom words in 1-2 page flips!
@@ -2293,7 +2293,7 @@ class LiveOverlayIME:
                             if rw not in seen_2:
                                 seen_2.add(rw)
                                 clean_2.append(rw)
-                        # 3) First-syllable single Hanzi right after top words (Pages 1-3: `租` on Page 1 for `zuka`, `知` on Page 3 for `liuyun`!)
+                        # 3) First-syllable single Hanzi right after top words (Pages 1-3: `租` on Page 1 for `zuka`, `流` on Page 1 for `liuyun`!)
                         for fc in s1_chars[:70]:
                             if fc and len(fc) == 1 and fc not in seen_2:
                                 seen_2.add(fc)
@@ -2482,7 +2482,7 @@ class LiveOverlayIME:
                 idx_zero = 0
             chosen = self.all_choices[idx_zero]
 
-            # ---- Prefix-Commit Partial Word Composition (e.g. `liuyun` -> pick `知` -> keep `yi` -> pick `意` -> `流韵` + auto-learn!) ----
+            # ---- Prefix-Commit Partial Word Composition (e.g. `liuyun` -> pick `流` -> keep `yun` -> pick `韵` -> `流韵` + auto-learn!) ----
             if (
                 was_preedit
                 and chosen
@@ -2719,7 +2719,6 @@ def main():
     if "--bridge-only" in sys.argv:
         # Pure silent headless TSF bridge daemon: ZERO Tk window, ZERO duplicate tray icon!
         import signal
-        jieba.initialize()
         ud = UserLexicon(APP_DIR / "user_dict.json")
         uf = UserFreqStore(APP_DIR / "user_freq.json")
         ep = EnglishWordPredictor(top_n=20000)

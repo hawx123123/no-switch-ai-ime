@@ -142,6 +142,9 @@ class EngineV3:
         self.jianpin_index = jianpin_index
         if self.jianpin_index is None and enable_jianpin:
             for cand_jp in (
+                self.onnx_dir / "jianpin_idiom_poetry.sqlite",
+                self.onnx_dir.parent / "assets" / "jianpin_idiom_poetry.sqlite",
+                Path(__file__).resolve().parents[1] / "assets" / "jianpin_idiom_poetry.sqlite",
                 self.onnx_dir / "jianpin_idiom_poetry.json.gz",
                 self.onnx_dir.parent / "assets" / "jianpin_idiom_poetry.json.gz",
                 Path(__file__).resolve().parents[1] / "assets" / "jianpin_idiom_poetry.json.gz",

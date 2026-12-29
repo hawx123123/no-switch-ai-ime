@@ -133,7 +133,7 @@ def is_english_token(tok: str) -> Tuple[bool, bool]:
     if not low.isalpha():
         return (True, True)
     py_ok = can_segment_pinyin(low)
-    zf = zipf_frequency(low, "en")
+    zf = zipf_frequency(low, "en", wordlist="small")
     if low in STRONG_EN_WORDS or low in CODE_KEYWORDS:
         return (True, not py_ok)
     if not py_ok:
@@ -179,7 +179,7 @@ def check_l0_passthrough(raw_input: str, context: str = "") -> Tuple[bool, str]:
         if len(s) == 1 and s.isascii():
             return (True, "single_ascii_key")
         # Single pure English word that CANNOT be pinyin (e.g. "hello", "docker", "script")
-        if s.isalpha() and len(s) >= 2 and not can_segment_pinyin(s) and zipf_frequency(s.lower(), "en") >= 2.5:
+        if s.isalpha() and len(s) >= 2 and not can_segment_pinyin(s) and zipf_frequency(s.lower(), "en", wordlist="small") >= 2.5:
             return (True, "single_impossible_pinyin_en")
         return (False, "single_token_to_neural")
 
@@ -191,7 +191,7 @@ def check_l0_passthrough(raw_input: str, context: str = "") -> Tuple[bool, str]:
         non_en_py = 0
         for t in tokens:
             c = t.strip(".,!?;:\"'()[]{}")
-            if c.isalpha() and can_segment_pinyin(c) and zipf_frequency(c.lower(), "en") < 3.2 and c.lower() not in STRONG_EN_WORDS and c.lower() not in CODE_KEYWORDS:
+            if c.isalpha() and can_segment_pinyin(c) and zipf_frequency(c.lower(), "en", wordlist="small") < 3.2 and c.lower() not in STRONG_EN_WORDS and c.lower() not in CODE_KEYWORDS:
                 non_en_py += 1
         if non_en_py == 0:
             return (True, "code_syntax")
@@ -201,7 +201,7 @@ def check_l0_passthrough(raw_input: str, context: str = "") -> Tuple[bool, str]:
         py_only = 0
         for t in tokens:
             c = t.strip(".,!?;:\"'()[]{}")
-            if c.isalpha() and can_segment_pinyin(c) and zipf_frequency(c.lower(), "en") < 3.0 and c.lower() not in CODE_KEYWORDS:
+            if c.isalpha() and can_segment_pinyin(c) and zipf_frequency(c.lower(), "en", wordlist="small") < 3.0 and c.lower() not in CODE_KEYWORDS:
                 py_only += 1
         if py_only == 0:
             return (True, "cli_or_sql_cmd")

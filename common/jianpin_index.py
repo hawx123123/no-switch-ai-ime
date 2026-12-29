@@ -17,6 +17,8 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import sqlite3
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -29,17 +31,53 @@ _HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
 class JianpinIdiomPoetryIndex:
+    """Supports both zero-RAM read-only SQLite (`.sqlite`, <1.5 MB RAM) and legacy `.json.gz`/`.json`."""
+
     def __init__(self, index_path: str | Path):
         p = Path(index_path)
-        if str(p).endswith(".gz"):
-            with gzip.open(p, "rt", encoding="utf-8") as f:
-                data = json.load(f)
+        self._conn: Optional[sqlite3.Connection] = None
+        self._lock = threading.Lock()
+        self.index: Dict[str, List[str]] = {}
+        self.next_map: Dict[str, List[str]] = {}
+        if p.suffix.lower() in (".sqlite", ".db"):
+            uri = f"file:{p.resolve().as_posix()}?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            self._conn.execute("PRAGMA cache_size=-1024")
+            meta = dict(self._conn.execute("SELECT k, v FROM meta").fetchall())
+            self.min_len: int = int(meta.get("min_len", 4))
+            self.max_len: int = int(meta.get("max_len", 7))
         else:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        self.min_len: int = int(data.get("min_len", 4))
-        self.max_len: int = int(data.get("max_len", 7))
-        self.index: Dict[str, List[str]] = data.get("index", {})
-        self.next_map: Dict[str, List[str]] = data.get("next_map", {})
+            if str(p).endswith(".gz"):
+                with gzip.open(p, "rt", encoding="utf-8") as f:
+                    data = json.load(f)
+            else:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            self.min_len = int(data.get("min_len", 4))
+            self.max_len = int(data.get("max_len", 7))
+            self.index = data.get("index", {})
+            self.next_map = data.get("next_map", {})
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _get_jp(self, key: str) -> Optional[List[str]]:
+        if self._conn is not None:
+            with self._lock:
+                row = self._conn.execute("SELECT v FROM jp WHERE k = ?", (key,)).fetchone()
+            return row[0].split("\t") if row and row[0] else None
+        return self.index.get(key)
+
+    def _get_next(self, key: str) -> Optional[List[str]]:
+        if self._conn is not None:
+            with self._lock:
+                row = self._conn.execute("SELECT v FROM nxt WHERE k = ?", (key,)).fetchone()
+            return row[0].split("\t") if row and row[0] else None
+        return self.next_map.get(key)
 
     def lookup(self, raw_input: str, context: str = "", limit: int = 8) -> Tuple[List[str], str]:
         """Return (candidates, priority_mode):
@@ -51,7 +89,7 @@ class JianpinIdiomPoetryIndex:
         if not (self.min_len <= len(s) <= self.max_len) or not s.isascii() or not s.isalpha() or not s.islower():
             return ([], "NONE")
 
-        cands = self.index.get(s)
+        cands = self._get_jp(s)
         if not cands:
             return ([], "NONE")
 
@@ -64,7 +102,7 @@ class JianpinIdiomPoetryIndex:
             for seg_len in (7, 6, 5, 4):
                 if len(ctx_clean) >= seg_len:
                     tail = ctx_clean[-seg_len:]
-                    paired = self.next_map.get(tail)
+                    paired = self._get_next(tail)
                     if paired:
                         for target_low in reversed(paired):
                             if target_low in out:
@@ -79,7 +117,7 @@ class JianpinIdiomPoetryIndex:
                             break
 
         # English & full-pinyin zero-collision gate
-        is_en = (s in STRONG_EN_WORDS) or (s in CODE_KEYWORDS) or (zipf_frequency(s, "en") >= 2.5)
+        is_en = (s in STRONG_EN_WORDS) or (s in CODE_KEYWORDS) or (zipf_frequency(s, "en", wordlist="small") >= 2.5)
         is_full_py = can_segment_pinyin(s)
 
         if is_en:

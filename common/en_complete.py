@@ -80,7 +80,7 @@ class EnglishWordPredictor:
             k = w.lower()
             vocab[k] = (w, idx)  # Curated brands always outrank generic words!
         offset = len(CURATED_CASED_WORDS) + 100
-        for idx, w in enumerate(top_n_list("en", top_n)):
+        for idx, w in enumerate(top_n_list("en", top_n, wordlist="small")):
             if len(w) >= 4 and w.isascii() and w.isalpha():
                 k = w.lower()
                 if k not in vocab:
