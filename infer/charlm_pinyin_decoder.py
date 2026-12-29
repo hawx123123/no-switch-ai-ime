@@ -301,9 +301,12 @@ class V11CharLMPinyinDecoder:
             if cancel_fn is not None and cancel_fn():
                 return ([], (time.perf_counter() - t0) * 1000.0)
 
-            # Keep wider cap at first-syllable landing positions, then narrow cleanly to beam_size
+            # Keep wider cap at first-syllable landing positions, then narrow cleanly to beam_size.
+            # Sort intermediate DAG merge buckets by length-normalized score (alpha=0.65) so multi-char
+            # splits like `xi'an` / `fang'an` are never starved by shorter 1-char splits (`xian`) before
+            # the following context arrives, while final ranking remains exact log-prob sum!
             pos_cap = beam0 if pos in first_pos_set else beam_size
-            bkt.sort(key=lambda x: x[0], reverse=True)
+            bkt.sort(key=lambda x: x[0] / (len(x[1]) ** 0.65), reverse=True)
             kept: List[Tuple[float, List[int], np.ndarray, np.ndarray]] = []
             seen_s = set()
             for item in bkt:
