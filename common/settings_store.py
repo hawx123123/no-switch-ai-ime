@@ -16,6 +16,19 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "auto_yield_cn_ime": True,         # Auto-sleep when Sogou/WeChat/MS Pinyin is in Chinese mode
     "game_chat_gate": "enter_only",    # "enter_only" | "enter_y_t" | "always"
     "extra_cad_game_exes": "",         # Comma-separated custom game/CAD EXEs (e.g. "mygame.exe, solidworks.exe")
+    "enable_v_mode": True,             # WeChat/Google `v` mode (strictly `^v[0-9]...`: calc/RMB/date; ZERO CAD/EN conflict!)
+    "enable_date_shortcuts": True,     # Dynamic `rq` / `sj` / `xq` date/time shortcuts (bypassed in CAD/Game)
+    "enable_emoji": True,              # Trailing Emoji hints (never steals Candidate #1-#2, bypassed in CAD/Game)
+    "enable_word_pick": True,          # `[` / `]` 以词定字 when candidate popup is open (bypassed if page_keys=='bracket')
+    "double_pinyin": "none",           # "none" (全拼) | "xiaohe" | "zrm" | "ms" | "sogou"
+    "fuzzy_zh_z": False,               # Southern fuzzy pinyin (ALL default OFF -> zero impact on standard Mandarin!)
+    "fuzzy_ch_c": False,
+    "fuzzy_sh_s": False,
+    "fuzzy_n_l": False,
+    "fuzzy_f_h": False,
+    "fuzzy_an_ang": False,
+    "fuzzy_en_eng": False,
+    "fuzzy_in_ing": False,
 }
 
 

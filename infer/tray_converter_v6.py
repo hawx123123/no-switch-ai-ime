@@ -50,6 +50,12 @@ except Exception:
 
 from common.case_postproc import clean_cjk_stray_spaces, normalize_mixed_proper_nouns
 from common.en_complete import EnglishWordPredictor
+from common.ime_extras import (
+    build_southern_fuzzy_map,
+    decode_double_pinyin_to_full,
+    expand_v_and_shortcuts,
+    suggest_emojis,
+)
 from common.l0_guard import VALID_PINYIN
 from common.norm_eval import has_cjk
 from common.settings_store import SettingsStore
@@ -970,7 +976,7 @@ class LiveOverlayIME:
         is_v9_dir = (self.onnx_dir / "v9_model_config.json").exists()
         self._ver_tag = "v10.0-Qwen8L" if is_v10_dir else ("v9.2-Qwen4L" if is_v9_dir else "v8.1-Synergy")
         self.root.title(f"流韵输入法 · FluxIME {self._ver_tag}（纯CPU零显存 · 托盘常驻 · 游戏静默锁）")
-        self.root.geometry("740x535")
+        self.root.geometry("760x640")
         self.root.configure(bg=BG_APP)
         ico_main = self._locate_asset("fluxime.ico")
         if ico_main is not None:
@@ -1008,6 +1014,21 @@ class LiveOverlayIME:
         self.game_chat_gate = str(d.get("game_chat_gate", "enter_only"))
         self.only_eng_layout = bool(d.get("auto_yield_cn_ime", True))
         self.extra_cad_exes = self.settings.parse_extra_exes()
+        self.enable_v_mode = bool(d.get("enable_v_mode", True))
+        self.enable_date_shortcuts = bool(d.get("enable_date_shortcuts", True))
+        self.enable_emoji = bool(d.get("enable_emoji", True))
+        self.enable_word_pick = bool(d.get("enable_word_pick", True))
+        self.double_pinyin = str(d.get("double_pinyin", "none") or "none")
+        self.fuzzy_flags: Dict[str, bool] = {
+            k: bool(d.get(f"fuzzy_{k}", False))
+            for k in ("zh_z", "ch_c", "sh_s", "n_l", "f_h", "an_ang", "en_eng", "in_ing")
+        }
+        if self.engine is not None and getattr(self.engine, "charlm_decoder", None) is not None:
+            try:
+                fmap = build_southern_fuzzy_map(self.engine.charlm_decoder.valid_pinyin, self.fuzzy_flags)
+                self.engine.charlm_decoder.set_southern_fuzzy(fmap)
+            except Exception:
+                pass
 
     def _log(self, msg: str):
         try:
@@ -1169,6 +1190,22 @@ class LiveOverlayIME:
         self.var_digit = tk.BooleanVar(value=self.enable_digit_pick)
         self.var_yield = tk.BooleanVar(value=self.only_eng_layout)
         self.var_extra_exes = tk.StringVar(value=str(self.settings.get("extra_cad_game_exes", "")))
+        self._sp_options = [
+            ("none", "全拼（默认，免Shift中英混输最准）"),
+            ("xiaohe", "小鹤双拼"),
+            ("zrm", "自然码双拼"),
+            ("ms", "微软双拼"),
+            ("sogou", "搜狗双拼"),
+        ]
+        self.var_sp = tk.StringVar(value=dict(self._sp_options).get(self.double_pinyin, self._sp_options[0][1]))
+        self.var_v_mode = tk.BooleanVar(value=self.enable_v_mode)
+        self.var_date_sc = tk.BooleanVar(value=self.enable_date_shortcuts)
+        self.var_emoji = tk.BooleanVar(value=self.enable_emoji)
+        self.var_word_pick = tk.BooleanVar(value=self.enable_word_pick)
+        self.var_fuzzy: Dict[str, tk.BooleanVar] = {
+            k: tk.BooleanVar(value=self.fuzzy_flags.get(k, False))
+            for k in ("zh_z", "ch_c", "sh_s", "n_l", "f_h", "an_ang", "en_eng", "in_ing")
+        }
 
         def _add_option_row(row_idx: int, label_txt: str, var: tk.StringVar, choices: List[Tuple[str, str]]):
             tk.Label(box, text=label_txt, fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).grid(
@@ -1188,40 +1225,72 @@ class LiveOverlayIME:
         _add_option_row(1, "候选上下翻页键：", self.var_page, PAGE_OPTIONS)
         _add_option_row(2, "游戏内防误弹门控：", self.var_game_gate, GAME_GATE_OPTIONS)
         _add_option_row(3, "兜底强转热键：", self.var_fallback, FALLBACK_OPTIONS)
+        _add_option_row(4, "拼音方案（默认全拼）：", self.var_sp, self._sp_options)
 
-        # Checkboxes row
+        # Checkboxes row 1
         chk_f = tk.Frame(box, bg=BG_PANEL)
-        chk_f.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 6))
+        chk_f.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 2))
         for var, txt in (
-            (self.var_preedit, "日常软件不删字预编辑"),
-            (self.var_digit, "主键盘 1~7 选候选"),
-            (self.var_yield, "智能避让搜狗/微信中文态"),
+            (self.var_preedit, "不删字预编辑"),
+            (self.var_digit, "1~7 选词"),
+            (self.var_yield, "避让搜狗/微信中文态"),
+            (self.var_word_pick, "[ / ] 以词定字"),
         ):
             tk.Checkbutton(
                 chk_f, text=txt, variable=var,
                 fg=TXT_MAIN, bg=BG_PANEL, selectcolor=BG_INPUT,
                 activebackground=BG_PANEL, activeforeground=PILL_AI,
                 font=("Microsoft YaHei UI", 9),
-            ).pack(side="left", padx=(0, 16))
+            ).pack(side="left", padx=(0, 12))
+
+        # Checkboxes row 2 (WeChat/Google ergonomics — all auto-bypassed in CAD & Games!)
+        chk_f2 = tk.Frame(box, bg=BG_PANEL)
+        chk_f2.grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 4))
+        for var, txt in (
+            (self.var_v_mode, "v 模式计算器/大写(v128*64)"),
+            (self.var_date_sc, "日期时间快捷(rq/sj/xq)"),
+            (self.var_emoji, "Emoji 联想(后位不抢首选)"),
+        ):
+            tk.Checkbutton(
+                chk_f2, text=txt, variable=var,
+                fg=TXT_MAIN, bg=BG_PANEL, selectcolor=BG_INPUT,
+                activebackground=BG_PANEL, activeforeground=PILL_AI,
+                font=("Microsoft YaHei UI", 9),
+            ).pack(side="left", padx=(0, 12))
+
+        # Southern Fuzzy Pinyin checkboxes (default ALL OFF)
+        fz_f = tk.Frame(box, bg=BG_PANEL)
+        fz_f.grid(row=7, column=0, columnspan=2, sticky="w", pady=(2, 4))
+        tk.Label(fz_f, text="模糊音：", fg=TXT_MUTED, bg=BG_PANEL, font=("Microsoft YaHei UI", 8, "bold")).pack(side="left", padx=(0, 6))
+        for fk, flbl in (
+            ("zh_z", "zh/z"), ("ch_c", "ch/c"), ("sh_s", "sh/s"), ("n_l", "n/l"),
+            ("f_h", "f/h"), ("an_ang", "an/ang"), ("en_eng", "en/eng"), ("in_ing", "in/ing"),
+        ):
+            tk.Checkbutton(
+                fz_f, text=flbl, variable=self.var_fuzzy[fk],
+                fg=TXT_MAIN, bg=BG_PANEL, selectcolor=BG_INPUT,
+                activebackground=BG_PANEL, activeforeground=PILL_AI,
+                font=("Microsoft YaHei UI", 8),
+            ).pack(side="left", padx=(0, 6))
 
         # Extra Game/CAD exes
         tk.Label(box, text="自定义游戏进程名：", fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).grid(
-            row=5, column=0, sticky="w", pady=(8, 2), padx=(0, 14)
+            row=8, column=0, sticky="w", pady=(6, 2), padx=(0, 14)
         )
         ent = tk.Entry(
             box, textvariable=self.var_extra_exes, width=42,
             bg=BG_INPUT, fg=TXT_MAIN, insertbackground=PILL_AI, relief="flat",
             highlightthickness=1, highlightbackground=BORDER_CARD, font=("Consolas", 9),
         )
-        ent.grid(row=5, column=1, sticky="we", pady=(8, 2))
+        ent.grid(row=8, column=1, sticky="we", pady=(6, 2))
         tk.Label(
-            box, text="（逗号分隔 exe 名，如 mygame.exe, game2.exe —— 战斗中完全静默，仅按 Enter 开聊天框后才激活）",
+            box, text="（逗号分隔 exe 名；候选框弹出时 Ctrl+1~7 可一键忘记误学错词）",
             fg=TXT_DIM, bg=BG_PANEL, font=("Microsoft YaHei UI", 8),
-        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        ).grid(row=9, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
         # Action buttons
         act = tk.Frame(box, bg=BG_PANEL)
-        act.grid(row=7, column=0, columnspan=2, sticky="we", pady=(8, 0))
+        act.grid(row=10, column=0, columnspan=2, sticky="we", pady=(4, 0))
         self.lbl_save_msg = tk.Label(act, text="修改后点击“保存并立即生效”，自动写入 settings.json", fg=TXT_MUTED, bg=BG_PANEL, font=("Microsoft YaHei UI", 9))
         self.lbl_save_msg.pack(side="left")
 
@@ -1254,6 +1323,12 @@ class LiveOverlayIME:
             "game_chat_gate": self._rev_lookup(GAME_GATE_OPTIONS, self.var_game_gate.get()),
             "auto_yield_cn_ime": bool(self.var_yield.get()),
             "extra_cad_game_exes": self.var_extra_exes.get().strip(),
+            "double_pinyin": self._rev_lookup(self._sp_options, self.var_sp.get()),
+            "enable_v_mode": bool(self.var_v_mode.get()),
+            "enable_date_shortcuts": bool(self.var_date_sc.get()),
+            "enable_emoji": bool(self.var_emoji.get()),
+            "enable_word_pick": bool(self.var_word_pick.get()),
+            **{f"fuzzy_{k}": bool(v.get()) for k, v in self.var_fuzzy.items()},
         }
         self.settings.set_many(updates)
         self._apply_settings_to_runtime()
@@ -1277,6 +1352,13 @@ class LiveOverlayIME:
         self.var_digit.set(self.enable_digit_pick)
         self.var_yield.set(self.only_eng_layout)
         self.var_extra_exes.set("")
+        self.var_sp.set(dict(self._sp_options)[self.double_pinyin])
+        self.var_v_mode.set(self.enable_v_mode)
+        self.var_date_sc.set(self.enable_date_shortcuts)
+        self.var_emoji.set(self.enable_emoji)
+        self.var_word_pick.set(self.enable_word_pick)
+        for k, v in self.var_fuzzy.items():
+            v.set(False)
         self._refresh_home_summary()
         if self._hook_tid:
             try:
@@ -1618,6 +1700,11 @@ class LiveOverlayIME:
             ms = (time.perf_counter() - t0) * 1000
             self.engine = eng
             self._rime_engine = rime
+            if getattr(eng, "charlm_decoder", None) is not None and any(self.fuzzy_flags.values()):
+                try:
+                    eng.charlm_decoder.set_southern_fuzzy(build_southern_fuzzy_map(eng.charlm_decoder.valid_pinyin, self.fuzzy_flags))
+                except Exception:
+                    pass
             # Start shared local Named-Pipe + HTTP bridge for native Weasel/Rime shell (zero extra RAM!)
             try:
                 srv = ImeBridgeServer(eng, user_dict=self.user_dict, user_freq=self.user_freq, en_pred=self.en_pred)
@@ -1764,6 +1851,22 @@ class LiveOverlayIME:
                                             self.ev_queue.put(("HIDE", 0))
                                     return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
+                        # Ctrl + 1..7 while candidate popup is visible -> forget a mislearned word from user_freq!
+                        if (
+                            self.popup_visible
+                            and self._fg_kind == "normal"
+                            and ctrl_down
+                            and (not alt_down)
+                            and (not win_down)
+                            and (0x31 <= vk <= 0x37)
+                        ):
+                            local_idx = vk - 0x31
+                            g_want = (self.selected_idx // PAGE_SIZE) * PAGE_SIZE + local_idx
+                            if g_want < len(self.all_choices):
+                                self._last_key_ts = now
+                                self.ev_queue.put(("FORGET_CAND", g_want))
+                                return 1
+
                         if ctrl_down or alt_down or win_down:
                             with self.buf_lock:
                                 if self._buf or self._locked_prefix:
@@ -1789,16 +1892,28 @@ class LiveOverlayIME:
                                 self.ev_queue.put(("HIDE", 0))
                                 return 1
 
+                            # Check if currently typing a `v` mode expression (e.g. `v128*64`, `v100-50`, `v(15+25)/2`)
+                            # so digits and `-`/`+` go into the math expression instead of paging/digit-pick!
+                            with self.buf_lock:
+                                _cur_b_now = self._buf
+                            in_v_expr = (
+                                self.enable_v_mode
+                                and self._fg_kind == "normal"
+                                and bool(_cur_b_now)
+                                and _cur_b_now[0] == "v"
+                                and (len(_cur_b_now) == 1 or _cur_b_now[1].isdigit() or _cur_b_now[1] == "(")
+                            )
+
                             # Page-Up / Page-Down via configured main-keyboard keys (default `-` / `+`=`=`) + Numpad +/-
                             # ALWAYS refresh `_last_key_ts = now` so extended multi-page browsing NEVER times out!
                             if self.popup_visible:
                                 prev_vk, next_vk = _page_vk_pair(self.page_keys_mode)
-                                if (prev_vk and vk == prev_vk and not shift_down) or vk == VK_SUBTRACT:
+                                if (not in_v_expr) and ((prev_vk and vk == prev_vk and not shift_down) or vk == VK_SUBTRACT):
                                     self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", -1))
                                     return 1
                                 # For '+' key (`=` key), allow BOTH `=` (unshifted), `+` (Shift+=), and Numpad `+`!
-                                if (next_vk and vk == next_vk and (not shift_down or next_vk == VK_OEM_PLUS)) or vk == VK_ADD:
+                                if (not in_v_expr) and ((next_vk and vk == next_vk and (not shift_down or next_vk == VK_OEM_PLUS)) or vk == VK_ADD):
                                     self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", 1))
                                     return 1
@@ -1809,6 +1924,17 @@ class LiveOverlayIME:
                                 if vk == VK_NEXT and not shift_down:
                                     self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", 1))
+                                    return 1
+                                # `[` / `]` 以词定字 (only when popup open, normal app, and not using bracket paging!)
+                                if (
+                                    self.enable_word_pick
+                                    and self._fg_kind == "normal"
+                                    and self.page_keys_mode != "bracket"
+                                    and (not shift_down)
+                                    and vk in (VK_OEM_4, VK_OEM_6)
+                                ):
+                                    self._last_key_ts = now
+                                    self.ev_queue.put(("WORD_PICK", 0 if vk == VK_OEM_4 else -1))
                                     return 1
 
                             if vk in (VK_DOWN, VK_RIGHT) and not shift_down:
@@ -1829,7 +1955,7 @@ class LiveOverlayIME:
                                 return 1
 
                             # Top-row 1..7 picks slot 1..7 ON THE CURRENT PAGE!
-                            if self.enable_digit_pick and self.popup_visible and not shift_down and (0x31 <= vk <= 0x37):
+                            if self.enable_digit_pick and self.popup_visible and (not in_v_expr) and not shift_down and (0x31 <= vk <= 0x37):
                                 local_idx = vk - 0x31
                                 page_idx = self.selected_idx // PAGE_SIZE
                                 g_want = page_idx * PAGE_SIZE + local_idx
@@ -2181,6 +2307,10 @@ class LiveOverlayIME:
                     self._commit_live(self.selected_idx, from_single_space=True)
                 elif ev == "COMMIT_LIVE":
                     self._commit_live(int(arg), from_single_space=False)
+                elif ev == "WORD_PICK":
+                    self._commit_word_pick(int(arg))
+                elif ev == "FORGET_CAND":
+                    self._forget_candidate(int(arg))
                 elif ev == "COMMIT_RAW":
                     self._commit_raw_english()
                 elif ev == "ALTQ_FALLBACK":
@@ -2230,17 +2360,64 @@ class LiveOverlayIME:
                 pass
         self._debounce_job = self.root.after(35, lambda: self._run_live_predict(fg_hwnd))
 
+    def _commit_word_pick(self, char_pos: int):
+        """`[` (char_pos=0) commits first CJK char, `]` (char_pos=-1) commits last CJK char of highlighted word."""
+        if not self.popup_visible or not self.all_choices or self.busy:
+            return
+        idx = max(0, min(self.selected_idx, len(self.all_choices) - 1))
+        word = self.all_choices[idx]
+        cjk_chars = [ch for ch in word if "\u4e00" <= ch <= "\u9fff"]
+        if len(cjk_chars) < 2:
+            return
+        picked_ch = cjk_chars[0] if char_pos == 0 else cjk_chars[-1]
+        self.all_choices[idx] = picked_ch
+        self._commit_live(idx, from_single_space=False)
+
+    def _forget_candidate(self, choice_idx: int):
+        """Ctrl+1..7: remove a mislearned word from user_freq.json and immediately refresh popup."""
+        if not self.popup_visible or not self.all_choices or choice_idx >= len(self.all_choices):
+            return
+        word = self.all_choices[choice_idx]
+        core = self.cur_core.strip()
+        removed = self.user_freq.forget(core, word)
+        if removed:
+            self.lbl_last.config(text=f"[已忘记错词] {core} ✕ {word}")
+            fg = self._buf_hwnd or int(user32.GetForegroundWindow() or 0)
+            self._run_live_predict(fg)
+        else:
+            self.lbl_last.config(text=f"[提示] '{word}' 不在个人高频记忆中")
+
     def _compute_candidates(self, core: str, cancel_fn=None) -> Tuple[List[str], str, float]:
+        # 0. WeChat/Google `v` mode & dynamic date/time (`rq`/`sj`/`xq`) — strictly bypassed in CAD & Games!
+        if self._buf_app_kind == "normal":
+            v_cands = expand_v_and_shortcuts(
+                core,
+                enable_v_mode=self.enable_v_mode,
+                enable_date_shortcuts=self.enable_date_shortcuts,
+            )
+            if v_cands:
+                out_v = list(v_cands)
+                if core not in out_v:
+                    out_v.append(core)
+                return out_v, "L1_V_SHORTCUT", 0.1
+
+        # Optional Double Pinyin front-end conversion (default "none" = full pinyin -> zero impact!)
+        query_core = core
+        if self._buf_app_kind == "normal" and self.double_pinyin != "none":
+            sp_full = decode_double_pinyin_to_full(core, self.double_pinyin, VALID_PINYIN)
+            if sp_full:
+                query_core = sp_full
+
         # Adaptive beam size:
         # - Short phrases get beam=14 (2 full candidate pages!)
         # - For v9-4L, long sentences (>20 chars) automatically use beam=1 (71ms P50 with identical 66.8% soft_em!)
-        n = len(core)
+        n = len(query_core)
         if getattr(self.engine, "is_v9", False):
             # Snappy live beam: Rime Lite supplies 105 single-char/word candidates, v11 CharLM handles pure-ZH DAG at beam=5!
             beam = 5 if n <= 16 else (4 if n <= 28 else 1)
         else:
             beam = 6 if n <= 12 else 4
-        res = run_with_span_shield(self.engine, core, context="", beam_size=beam, use_cache=True, cancel_fn=cancel_fn)
+        res = run_with_span_shield(self.engine, query_core, context="", beam_size=beam, use_cache=True, cancel_fn=cancel_fn)
         if res.get("cancelled"):
             return [], "CANCELLED", float(res.get("latency_ms", 0.0))
         route = str(res.get("route", "L2_SLM_MIX"))
@@ -2396,7 +2573,15 @@ class LiveOverlayIME:
 
         # Local self-learning promotion (up to 15 pages = 105 candidates for full words + first-syllable single chars!)
         merged = self.user_freq.rerank(core, merged)[:105]
-        return merged, route, ms
+        # Trailing lightweight Emoji associations (only in normal desktop apps, NEVER steals Candidate #1-#3!)
+        if self.enable_emoji and self._buf_app_kind == "normal" and route != "L0_EN_LOCK" and merged:
+            emos = suggest_emojis(core, merged[0], limit=2)
+            if emos:
+                ins_at = min(len(merged), 4)
+                for e_ch in reversed(emos):
+                    if e_ch not in merged:
+                        merged.insert(ins_at, e_ch)
+        return merged[:105], route, ms
 
     def _run_live_predict(self, fg_hwnd: int):
         self._debounce_job = None
@@ -2599,8 +2784,18 @@ class LiveOverlayIME:
             if len(full_src) >= 2 and full_chosen != full_src:
                 self.user_freq.record(full_src, full_chosen)
                 if locked_parts:
-                    # Explicit custom-word composition (`liuyun` -> `流韵`): give strong boost so it's #1 next time!
+                    # Explicit custom-word composition (`zuka` -> `租卡`): give strong boost + live DAG shortcut!
                     self.user_freq.record(full_src, full_chosen)
+                    if self.engine is not None and getattr(self.engine, "domain_lexicon", None) is not None:
+                        try:
+                            self.engine.domain_lexicon.add_runtime_entry(full_chosen, full_src, bonus=3.8)
+                        except Exception:
+                            pass
+            if self.engine is not None and getattr(self.engine, "charlm_decoder", None) is not None:
+                try:
+                    self.engine.charlm_decoder.reset_incremental_cache()
+                except Exception:
+                    pass
 
             cur_hwnd = int(user32.GetForegroundWindow() or 0)
             if target_hwnd and cur_hwnd != target_hwnd:

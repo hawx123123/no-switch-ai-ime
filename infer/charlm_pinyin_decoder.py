@@ -160,6 +160,7 @@ class V11CharLMPinyinDecoder:
         self.max_seq_len = int(self.cfg.get("max_seq_len", 256))
         self.fixed_max_ctx = max(16, self.max_seq_len - 68)
         self.lexicon = lexicon
+        self.southern_fuzzy: Dict[str, List[str]] = {}
 
         # Context prefill LRU cache (eliminates redundant 10-20 ms context prefill on every keystroke!)
         self._ctx_cache: OrderedDict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
@@ -180,6 +181,10 @@ class V11CharLMPinyinDecoder:
 
     def set_lexicon(self, lexicon) -> None:
         self.lexicon = lexicon
+        self.reset_incremental_cache()
+
+    def set_southern_fuzzy(self, fuzzy_map: Dict[str, List[str]]) -> None:
+        self.southern_fuzzy = dict(fuzzy_map) if fuzzy_map else {}
         self.reset_incremental_cache()
 
     def reset_incremental_cache(self) -> None:
@@ -607,6 +612,16 @@ class V11CharLMPinyinDecoder:
                 arr = self.init_to_ids.get(tok)
             if arr is None or len(arr) == 0:
                 return np.array([self.unk_id], dtype=np.int64)
+            if is_full and self.southern_fuzzy:
+                alts = self.southern_fuzzy.get(tok)
+                if alts:
+                    parts_a = [arr[:per_syl_cap]]
+                    for a_syl in alts:
+                        aa = self.py_to_ids.get(a_syl)
+                        if aa is not None and len(aa) > 0:
+                            parts_a.append(aa[: min(60, per_syl_cap)])
+                    if len(parts_a) > 1:
+                        return np.unique(np.concatenate(parts_a))[:per_syl_cap]
             return arr[:per_syl_cap]
 
         ctx_tail = self._normalize_ctx_tail(context, max_ctx_chars=self.fixed_max_ctx)

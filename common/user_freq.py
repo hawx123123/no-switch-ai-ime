@@ -48,6 +48,19 @@ class UserFreqStore:
                 del self.data[oldest]
         self._save()
 
+    def forget(self, pinyin_core: str, chosen: str) -> bool:
+        """Remove a mistyped / unwanted learned word from local frequency memory."""
+        key = pinyin_core.strip().lower()
+        val = chosen.strip()
+        bucket = self.data.get(key)
+        if not bucket or val not in bucket:
+            return False
+        del bucket[val]
+        if not bucket:
+            del self.data[key]
+        self._save()
+        return True
+
     def rerank(self, pinyin_core: str, candidates: List[str]) -> List[str]:
         """Promote previously chosen candidates for this exact pinyin input to the front."""
         key = pinyin_core.strip().lower()
