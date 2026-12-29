@@ -13,6 +13,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -236,38 +237,40 @@ class RimeOctagramEngine:
         ok = self.rime.RimeSelectSchema(self.sid, schema_id.encode("utf-8"))
         assert ok, f"RimeSelectSchema({schema_id}) failed!"
         self.rime.RimeSetOption(self.sid, b"ascii_mode", 0)
+        self._lock = threading.RLock()
         # Warmup once
         self.decode_pinyin("nihao")
 
     def decode_pinyin(self, py_str: str, top_k: int = 6) -> Tuple[List[str], float]:
-        """Feed clean lowercase pinyin (glued or apostrophe-separated) into Rime Octagram."""
+        """Feed clean lowercase pinyin (glued or apostrophe-separated) into Rime Octagram (thread-safe)."""
         seq = re.sub(r"\s+", "'", py_str.strip().lower())
         seq = re.sub(r"[^a-z']", "", seq).strip("'")
         if not seq:
             return ([], 0.0)
 
         t0 = time.perf_counter()
-        self.rime.RimeClearComposition(self.sid)
-        self.rime.RimeSimulateKeySequence(self.sid, seq.encode("ascii"))
+        with self._lock:
+            self.rime.RimeClearComposition(self.sid)
+            self.rime.RimeSimulateKeySequence(self.sid, seq.encode("ascii"))
 
-        ctx = RimeContext()
-        ctx.data_size = ctypes.sizeof(RimeContext) - ctypes.sizeof(ctypes.c_int)
-        cands: List[str] = []
-        if self.rime.RimeGetContext(self.sid, ctypes.byref(ctx)):
-            n = min(top_k, ctx.menu.num_candidates)
-            for i in range(n):
-                raw_t = ctx.menu.candidates[i].text
-                if raw_t:
-                    cands.append(raw_t.decode("utf-8", errors="ignore"))
-            if not cands and ctx.commit_text_preview:
-                cands.append(ctx.commit_text_preview.decode("utf-8", errors="ignore"))
-            self.rime.RimeFreeContext(ctypes.byref(ctx))
-        self.rime.RimeClearComposition(self.sid)
+            ctx = RimeContext()
+            ctx.data_size = ctypes.sizeof(RimeContext) - ctypes.sizeof(ctypes.c_int)
+            cands: List[str] = []
+            if self.rime.RimeGetContext(self.sid, ctypes.byref(ctx)):
+                n = min(top_k, ctx.menu.num_candidates)
+                for i in range(n):
+                    raw_t = ctx.menu.candidates[i].text
+                    if raw_t:
+                        cands.append(raw_t.decode("utf-8", errors="ignore"))
+                if not cands and ctx.commit_text_preview:
+                    cands.append(ctx.commit_text_preview.decode("utf-8", errors="ignore"))
+                self.rime.RimeFreeContext(ctypes.byref(ctx))
+            self.rime.RimeClearComposition(self.sid)
         ms = (time.perf_counter() - t0) * 1000.0
         return (cands, ms)
 
     def decode_pinyin_all(self, py_str: str, limit: int = 70) -> Tuple[List[str], float]:
-        """Return up to `limit` deduplicated multi-page candidates (phrases + single chars) via RimeCandidateListIterator.
+        """Return up to `limit` deduplicated multi-page candidates (phrases + single chars) via RimeCandidateListIterator (thread-safe).
         Prioritizes common BMP CJK characters (U+4E00..U+9FFF) ahead of rare Extension A/B glyphs to avoid tofu boxes."""
         seq = re.sub(r"\s+", "'", py_str.strip().lower())
         seq = re.sub(r"[^a-z']", "", seq).strip("'")
@@ -275,31 +278,32 @@ class RimeOctagramEngine:
             return ([], 0.0)
 
         t0 = time.perf_counter()
-        self.rime.RimeClearComposition(self.sid)
-        self.rime.RimeSimulateKeySequence(self.sid, seq.encode("ascii"))
-
         common: List[str] = []
         rare: List[str] = []
         seen = set()
-        it = RimeCandidateListIterator()
-        if self.rime.RimeCandidateListBegin(self.sid, ctypes.byref(it)):
-            scanned = 0
-            max_scan = max(limit * 3, 210)
-            while scanned < max_scan and len(common) < limit and self.rime.RimeCandidateListNext(ctypes.byref(it)):
-                scanned += 1
-                raw_t = it.candidate.text
-                if not raw_t:
-                    continue
-                txt = raw_t.decode("utf-8", errors="ignore").strip()
-                if not txt or txt in seen:
-                    continue
-                seen.add(txt)
-                if all("\u4e00" <= ch <= "\u9fff" or ch.isascii() for ch in txt):
-                    common.append(txt)
-                else:
-                    rare.append(txt)
-            self.rime.RimeCandidateListEnd(ctypes.byref(it))
-        self.rime.RimeClearComposition(self.sid)
+        with self._lock:
+            self.rime.RimeClearComposition(self.sid)
+            self.rime.RimeSimulateKeySequence(self.sid, seq.encode("ascii"))
+
+            it = RimeCandidateListIterator()
+            if self.rime.RimeCandidateListBegin(self.sid, ctypes.byref(it)):
+                scanned = 0
+                max_scan = max(limit * 3, 210)
+                while scanned < max_scan and len(common) < limit and self.rime.RimeCandidateListNext(ctypes.byref(it)):
+                    scanned += 1
+                    raw_t = it.candidate.text
+                    if not raw_t:
+                        continue
+                    txt = raw_t.decode("utf-8", errors="ignore").strip()
+                    if not txt or txt in seen:
+                        continue
+                    seen.add(txt)
+                    if all("\u4e00" <= ch <= "\u9fff" or ch.isascii() for ch in txt):
+                        common.append(txt)
+                    else:
+                        rare.append(txt)
+                self.rime.RimeCandidateListEnd(ctypes.byref(it))
+            self.rime.RimeClearComposition(self.sid)
         cands = (common + rare)[:limit]
         ms = (time.perf_counter() - t0) * 1000.0
         return (cands, ms)

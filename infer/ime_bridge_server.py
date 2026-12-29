@@ -18,7 +18,9 @@ Runs a single shared instance of `v9.0-Qwen4L` (+ Rime Wanxiang + SpanShield + U
 """
 from __future__ import annotations
 import ctypes
+from ctypes import wintypes
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +28,8 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from common.case_postproc import clean_cjk_stray_spaces, normalize_mixed_proper_nouns
+from common.l0_guard import VALID_PINYIN
+from common.norm_eval import has_cjk
 from common.span_shield import restore_cli_flag_spacing, run_with_span_shield
 
 PIPE_NAME = r"\\.\pipe\noswitch_ai_ime"
@@ -41,7 +45,7 @@ _PIPE_UNLIMITED_INSTANCES = 255
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _ERROR_PIPE_CONNECTED = 535
 
-_k32 = ctypes.windll.kernel32
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _k32.CreateNamedPipeW.restype = ctypes.c_void_p
 _k32.CreateNamedPipeW.argtypes = [
     ctypes.c_wchar_p,
@@ -71,6 +75,74 @@ _k32.WriteFile.argtypes = [
 _k32.FlushFileBuffers.argtypes = [ctypes.c_void_p]
 _k32.DisconnectNamedPipe.argtypes = [ctypes.c_void_p]
 _k32.CloseHandle.argtypes = [ctypes.c_void_p]
+_k32.LocalFree.argtypes = [ctypes.c_void_p]
+_k32.LocalFree.restype = ctypes.c_void_p
+
+_advapi32 = ctypes.windll.advapi32
+_advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+    ctypes.c_wchar_p,
+    ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.POINTER(ctypes.c_uint32),
+]
+_advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+
+
+class _SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("nLength", ctypes.c_uint32),
+        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("bInheritHandle", ctypes.c_int),
+    ]
+
+
+def _build_open_pipe_sa(include_sacl: bool = True):
+    """SDDL: allow Everyone (WD) & AppContainer (AC) GRGW (+ Low-IL no-write-up when allowed).
+    Eliminates Access Denied (err=5) across UAC / Medium-IL / Win11 UWP Notepad & Edge!"""
+    sddl = "D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)" if include_sacl else "D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)"
+    p_sd = ctypes.c_void_p(0)
+    sd_sz = ctypes.c_uint32(0)
+    ok = _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(p_sd), ctypes.byref(sd_sz)
+    )
+    if not ok or not p_sd.value:
+        return None, None
+    sa = _SECURITY_ATTRIBUTES()
+    sa.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
+    sa.lpSecurityDescriptor = p_sd.value
+    sa.bInheritHandle = 0
+    return sa, p_sd
+
+
+def _segment_pinyin_syllables(py_str: str) -> List[str]:
+    """Segment clean lowercase pinyin into Mandarin syllables preferring fewest (longest valid) syllables."""
+    s = (py_str or "").strip().lower()
+    if not s or not s.isascii():
+        return []
+    parts = [p for p in re.split(r"[\s']+", s) if p]
+    out: List[str] = []
+    for part in parts:
+        if not part.isalpha():
+            return []
+        n = len(part)
+        dp: List[Optional[Tuple[int, int]]] = [None] * (n + 1)
+        dp[n] = (0, n)
+        for i in range(n - 1, -1, -1):
+            best: Optional[Tuple[int, int]] = None
+            for j in range(min(n, i + 6), i, -1):
+                if part[i:j] in VALID_PINYIN and dp[j] is not None:
+                    cand = (dp[j][0] + 1, j)
+                    if best is None or cand[0] < best[0]:
+                        best = cand
+            dp[i] = best
+        if dp[0] is None:
+            return []
+        idx = 0
+        while idx < n:
+            nxt = dp[idx][1]  # type: ignore[index]
+            out.append(part[idx:nxt])
+            idx = nxt
+    return out
 
 
 def _sanitize_field(s: str) -> str:
@@ -102,7 +174,12 @@ class ImeBridgeServer:
         self._threads: List[threading.Thread] = []
         self.req_count = 0
         self._req_lock = threading.Lock()
-        self.model_tag = "v9.0-Qwen4L" if getattr(engine, "is_v9", False) else "v8.1-Synergy"
+        self._pipe_sa, self._pipe_sd = _build_open_pipe_sa(include_sacl=True)
+        self._pipe_sa_dacl, self._pipe_sd_dacl = _build_open_pipe_sa(include_sacl=False)
+        enc_l = int(getattr(engine, "cfg", {}).get("enc_layers", 4)) if getattr(engine, "is_v9", False) else 0
+        self.model_tag = (
+            "v10.0-Qwen8L" if enc_l >= 8 else ("v9.2-Qwen4L" if getattr(engine, "is_v9", False) else "v8.1-Synergy")
+        )
 
     def predict_candidates(
         self,
@@ -147,8 +224,10 @@ class ImeBridgeServer:
             cands = cands or [core]
 
         # Optional English whole-word completion (e.g. Starb -> Starbucks)
+        full_en: List[str] = []
+        word_en: List[str] = []
+        top1 = cands[0] if cands else core
         if self.en_pred is not None and cands:
-            top1 = cands[0]
             try:
                 full_en, word_en = self.en_pred.suggest_for_input(core, top1)
                 merged = [top1]
@@ -161,6 +240,98 @@ class ImeBridgeServer:
             except Exception:
                 pass
 
+        # ---- Strict Google-Pinyin-Grade Basic IME Hygiene for 1-Syllable & 2-Syllable Clean Pure Pinyin ----
+        # Eliminates noisy neural beam hallucinations (`"你好`, `你好 A`, `罪/4 组` on `zu`, `足看` on `zuka`, `3 之一` on `liuyun`)
+        # and guarantees 10 full pages (70 candidates) of exact-pinyin words + single characters in native TSF shells!
+        rime_eng = getattr(self.engine, "rime_engine", None)
+        if (
+            rime_eng is not None
+            and route != "L1_JIANPIN_IDIOM_POETRY"
+            and core.isascii()
+            and core.islower()
+            and len(core) <= 28
+            and all(("a" <= ch <= "z") or ch in ("'", " ") for ch in core)
+        ):
+            try:
+                should_rime = (route != "L0_EN_LOCK") or (len(core) <= 6 and " " not in core)
+                if should_rime and hasattr(rime_eng, "decode_pinyin_all"):
+                    rime_all, _ = rime_eng.decode_pinyin_all(core, limit=105)
+                    syls_c = _segment_pinyin_syllables(core)
+                    if len(syls_c) == 1:
+                        exact_singles = [rc for rc in rime_all if rc and len(rc) == 1]
+                        exact_set = set(exact_singles)
+                        clean_1: List[str] = []
+                        seen_1 = set()
+                        if route == "L0_EN_LOCK" and top1 and not has_cjk(top1):
+                            clean_1.append(top1)
+                            seen_1.add(top1)
+                        elif top1 in exact_set:
+                            clean_1.append(top1)
+                            seen_1.add(top1)
+                        for ch in exact_singles:
+                            if ch not in seen_1:
+                                seen_1.add(ch)
+                                clean_1.append(ch)
+                        for en_w in (full_en[:2] + word_en[:2]):
+                            if en_w and en_w not in seen_1:
+                                seen_1.add(en_w)
+                                clean_1.append(en_w)
+                        if core not in seen_1:
+                            clean_1.append(core)
+                        cands = clean_1
+                    elif len(syls_c) == 2 and route != "L0_EN_LOCK":
+                        s1_chars, _ = rime_eng.decode_pinyin_all(syls_c[0], limit=70)
+                        s2_chars, _ = rime_eng.decode_pinyin_all(syls_c[1], limit=70)
+                        s1_set = {c for c in s1_chars if len(c) == 1}
+                        s2_set = {c for c in s2_chars if len(c) == 1}
+                        rime_2char = [rc for rc in rime_all if rc and len(rc) == 2]
+                        rime_2set = set(rime_2char)
+
+                        def _is_valid_2syl(w: str) -> bool:
+                            if w in rime_2set:
+                                return True
+                            return len(w) == 2 and (w[0] in s1_set) and (w[1] in s2_set)
+
+                        clean_2: List[str] = []
+                        seen_2 = set()
+                        for nc in cands:
+                            if nc and _is_valid_2syl(nc) and nc not in seen_2:
+                                seen_2.add(nc)
+                                clean_2.append(nc)
+                        for rw in rime_2char[:14]:
+                            if rw not in seen_2:
+                                seen_2.add(rw)
+                                clean_2.append(rw)
+                        for fc in s1_chars[:70]:
+                            if fc and len(fc) == 1 and fc not in seen_2:
+                                seen_2.add(fc)
+                                clean_2.append(fc)
+                        for rw in rime_2char[14:]:
+                            if rw not in seen_2:
+                                seen_2.add(rw)
+                                clean_2.append(rw)
+                        for en_w in (full_en[:2] + word_en[:2]):
+                            if en_w and en_w not in seen_2:
+                                seen_2.add(en_w)
+                                clean_2.append(en_w)
+                        if core not in seen_2:
+                            clean_2.append(core)
+                        cands = clean_2
+                    else:
+                        seen_m = set(cands)
+                        for rc in rime_all:
+                            if rc and rc not in seen_m:
+                                seen_m.add(rc)
+                                cands.append(rc)
+                        if len(syls_c) >= 2:
+                            first_chars, _ = rime_eng.decode_pinyin_all(syls_c[0], limit=70)
+                            for fc in first_chars:
+                                if fc and len(fc) == 1 and fc not in seen_m:
+                                    seen_m.add(fc)
+                                    cands.append(fc)
+            except Exception:
+                pass
+
         if self.user_freq is not None and route != "L0_EN_LOCK":
             try:
                 cands = self.user_freq.rerank(core, cands)
@@ -170,7 +341,7 @@ class ImeBridgeServer:
         with self._req_lock:
             self.req_count += 1
         ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return route, cands[:12], ms
+        return route, cands[:105], ms
 
     def record_commit(self, raw_input: str, chosen: str) -> None:
         if self.user_freq is not None and raw_input and chosen:
@@ -207,23 +378,32 @@ class ImeBridgeServer:
         buf = ctypes.create_string_buffer(16384)
         n_read = ctypes.c_uint32(0)
         n_written = ctypes.c_uint32(0)
+        sa_candidates = [
+            ctypes.byref(self._pipe_sa) if self._pipe_sa is not None else None,
+            ctypes.byref(self._pipe_sa_dacl) if self._pipe_sa_dacl is not None else None,
+            None,
+        ]
         while not self._stop_ev.is_set():
-            h = _k32.CreateNamedPipeW(
-                self.pipe_name,
-                _PIPE_ACCESS_DUPLEX,
-                _PIPE_TYPE_BYTE | _PIPE_READMODE_BYTE | _PIPE_WAIT,
-                _PIPE_UNLIMITED_INSTANCES,
-                65536,
-                65536,
-                0,
-                None,
-            )
+            h = None
+            for sa_ptr in sa_candidates:
+                h = _k32.CreateNamedPipeW(
+                    self.pipe_name,
+                    _PIPE_ACCESS_DUPLEX,
+                    _PIPE_TYPE_BYTE | _PIPE_READMODE_BYTE | _PIPE_WAIT,
+                    _PIPE_UNLIMITED_INSTANCES,
+                    65536,
+                    65536,
+                    0,
+                    sa_ptr,
+                )
+                if h and h != _INVALID_HANDLE_VALUE:
+                    break
             if not h or h == _INVALID_HANDLE_VALUE:
                 time.sleep(0.1)
                 continue
             try:
                 ok = _k32.ConnectNamedPipe(h, None)
-                if not ok and _k32.GetLastError() != _ERROR_PIPE_CONNECTED:
+                if not ok and ctypes.get_last_error() != _ERROR_PIPE_CONNECTED:
                     continue
                 if self._stop_ev.is_set():
                     break

@@ -19,10 +19,16 @@ import numpy as np
 import onnxruntime as ort
 
 from common.cased_wp import CasedWordPieceTokenizer
+from common.jianpin_index import JianpinIdiomPoetryIndex
 from common.l0_guard import check_l0_passthrough
 from common.norm_eval import is_hallucination
 from common.tokenizers import BOS_ID, EOS_ID, DecoderTokenizer, EncoderTokenizer
 from common.v9_tokenizer import V9SpanAwareEncoderTokenizer
+try:
+    from infer.charlm_pinyin_decoder import V11CharLMPinyinDecoder, segment_pinyin_flexible
+except Exception:
+    V11CharLMPinyinDecoder = None  # type: ignore
+    segment_pinyin_flexible = None  # type: ignore
 
 # Safe zero-false-positive Chinese typing habit normalizer (runs ONLY after L0 guard allows conversion):
 # 1. j/q/x/y + v -> u (e.g. qvan -> quan, xve -> xue, jve -> jue, yvn -> yun): never occurs in English words.
@@ -58,6 +64,52 @@ def _log_softmax(x: np.ndarray) -> np.ndarray:
     return y - np.log(np.sum(np.exp(y), axis=-1, keepdims=True) + 1e-12)
 
 
+def _classify_charlm_route(text: str, charlm) -> str:
+    """Classify pure lowercase pinyin for Dual-Track v11 CharLM routing:
+      - 'FULL': 100% valid full-syllable Mandarin pinyin (len >= 4, zero typos/English)
+      - 'PARTIAL_JP': mixed full-syllable + initial-letter partial jianpin (e.g. `nihaowsm`, `wojtqchifan`)
+      - '': route to v9.0-4L Seq2Seq (1-syl short words, mixed ZH+EN, CLI, code, physical typos)
+    """
+    s = (text or "").strip()
+    if len(s) < 4 or len(s) > 120:
+        return ""
+    if not s.isascii() or not s.islower():
+        return ""
+    if not all(("a" <= ch <= "z") or ch in (" ", "'") for ch in s):
+        return ""
+    parts = [p for p in re.split(r"[\s']+", s) if p]
+    if not parts:
+        return ""
+    vp = charlm.valid_pinyin
+    all_full = True
+    for part in parts:
+        n = len(part)
+        can = [False] * (n + 1)
+        can[n] = True
+        for i in range(n - 1, -1, -1):
+            for j in range(min(n, i + 6), i, -1):
+                if part[i:j] in vp and can[j]:
+                    can[i] = True
+                    break
+        if not can[0]:
+            all_full = False
+            break
+    if all_full:
+        # 1-syllable inputs (`zu`, `zhi`, `ni`) are better served by Rime 105-char single-char recall + v9
+        if len(parts) == 1 and parts[0] in vp and len(parts[0]) <= 5:
+            return ""
+        return "FULL"
+    # Mixed partial jianpin check (`nihaowsm`, `wojtqchifan`): >= 5 chars, >= 1 full multi-char syllable + >= 2 initials, no typos
+    if len(s) >= 5 and segment_pinyin_flexible is not None:
+        segs = segment_pinyin_flexible(s, valid_pinyin=vp)
+        if segs and len(segs) >= 3:
+            n_full = sum(1 for tok, is_f in segs if is_f and len(tok) >= 2)
+            n_init = sum(1 for _, is_f in segs if not is_f)
+            if n_full >= 1 and n_init >= 1 and (n_full + n_init) == len(segs):
+                return "PARTIAL_JP"
+    return ""
+
+
 class EngineV3:
     def __init__(
         self,
@@ -67,6 +119,11 @@ class EngineV3:
         cache_size: int = 2048,
         rime_engine=None,
         rime_pure_zh_bonus: float = 3.5,
+        rime_ctx_zh_bonus: float = 2.0,
+        jianpin_index=None,
+        enable_jianpin: bool = True,
+        charlm_decoder=None,
+        enable_charlm: bool = True,
     ):
         self.onnx_dir = Path(onnx_dir)
         self.is_v9 = (self.onnx_dir / "v9_model_config.json").exists()
@@ -81,7 +138,35 @@ class EngineV3:
         self.cache_size = cache_size
         self.rime_engine = rime_engine
         self.rime_pure_zh_bonus = float(rime_pure_zh_bonus)
+        self.rime_ctx_zh_bonus = float(rime_ctx_zh_bonus)
+        self.jianpin_index = jianpin_index
+        if self.jianpin_index is None and enable_jianpin:
+            for cand_jp in (
+                self.onnx_dir / "jianpin_idiom_poetry.json.gz",
+                self.onnx_dir.parent / "assets" / "jianpin_idiom_poetry.json.gz",
+                Path(__file__).resolve().parents[1] / "assets" / "jianpin_idiom_poetry.json.gz",
+            ):
+                if cand_jp.exists():
+                    try:
+                        self.jianpin_index = JianpinIdiomPoetryIndex(cand_jp)
+                    except Exception:
+                        self.jianpin_index = None
+                    break
+        self.charlm_decoder = charlm_decoder
+        if self.charlm_decoder is None and enable_charlm and V11CharLMPinyinDecoder is not None:
+            for cand_clm in (
+                self.onnx_dir.parent / "onnx_v11_charlm",
+                self.onnx_dir / "onnx_v11_charlm",
+                Path(__file__).resolve().parents[1] / "onnx_v11_charlm",
+            ):
+                if (cand_clm / "v11_charlm_int8.onnx").exists() and (cand_clm / "v11_char_vocab_8192.json").exists():
+                    try:
+                        self.charlm_decoder = V11CharLMPinyinDecoder(cand_clm, num_threads=num_threads)
+                    except Exception:
+                        self.charlm_decoder = None
+                    break
         self.max_src_len = int(self.cfg.get("max_src_len", 256))
+        self.max_ctx_toks = int(self.cfg.get("max_ctx_toks", 40))
         self._cache: OrderedDict[Tuple[str, str, int], Dict[str, object]] = OrderedDict()
 
         so = ort.SessionOptions()
@@ -322,7 +407,7 @@ class EngineV3:
     ) -> Dict[str, object]:
         t0 = time.perf_counter()
         bs = beam_size or self.beam_size
-        cache_key = (context[-40:] if context else "", raw_input, bs)
+        cache_key = (context[-120:] if context else "", raw_input, bs)
         if use_cache and cache_key in self._cache:
             res = dict(self._cache[cache_key])
             res["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -344,8 +429,68 @@ class EngineV3:
                 self._put_cache(cache_key, res)
             return res
 
-        # 2. Neural Seq2Seq Beam Decoding (with safe Chinese typing-habit normalization + optional v8/v9 Rime draft)
+        # 1.5 Fast 4-7 Char Idiom & Classical Poetry Initial-Letter Jianpin (< 0.05 ms, zero English/full-pinyin hijack!)
+        jp_secondary: List[str] = []
+        if self.jianpin_index is not None:
+            jp_cands, jp_mode = self.jianpin_index.lookup(raw_input, context=context, limit=max(6, bs))
+            if jp_mode == "PRIMARY" and jp_cands:
+                cands_out = list(jp_cands)
+                if raw_input not in cands_out:
+                    cands_out.append(raw_input)
+                res = {
+                    "pred": cands_out[0],
+                    "candidates": cands_out[: max(6, bs)],
+                    "route": "L1_JIANPIN_IDIOM_POETRY",
+                    "reason": "jianpin_4_7_primary",
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "cache_hit": False,
+                }
+                if use_cache:
+                    self._put_cache(cache_key, res)
+                return res
+            elif jp_mode == "SECONDARY" and jp_cands:
+                jp_secondary = jp_cands
+
+        # 1.8 Dual-Track v11 CharLM Pure-ZH & Partial-Jianpin Route (66 MB INT8, ZERO .gram!)
+        # Keep double-space noisy/typo streams on typo-tolerant v9.0-4L; route clean glued/spaced pinyin to v11 CharLM!
         norm_in = normalize_neural_input(raw_input)
+        if self.charlm_decoder is not None and ("  " not in raw_input):
+            clm_kind = _classify_charlm_route(norm_in, self.charlm_decoder)
+            if clm_kind:
+                clm_beam = max(5, min(bs, 6)) if clm_kind == "FULL" else max(6, min(bs, 8))
+                clm_res, _ = self.charlm_decoder.decode_pinyin_beam(
+                    norm_in, context=context, beam_size=clm_beam, eos_w=0.0, cancel_fn=cancel_fn
+                )
+                if cancel_fn is not None and cancel_fn():
+                    return {
+                        "pred": raw_input,
+                        "candidates": [raw_input],
+                        "route": "CANCELLED",
+                        "reason": "preempted_by_newer_keystroke",
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "cache_hit": False,
+                        "cancelled": True,
+                    }
+                if clm_res:
+                    cands_out: List[str] = [t for t, _ in clm_res if t]
+                    for js in jp_secondary:
+                        if js and js not in cands_out:
+                            cands_out.append(js)
+                    if raw_input not in cands_out:
+                        cands_out.append(raw_input)
+                    res = {
+                        "pred": cands_out[0],
+                        "candidates": cands_out,
+                        "route": "L2_V11_CHARLM_DAG" if clm_kind == "FULL" else "L2_V11_CHARLM_PARTIAL_JP",
+                        "reason": f"v11_charlm_{clm_kind.lower()}",
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "cache_hit": False,
+                    }
+                    if use_cache:
+                        self._put_cache(cache_key, res)
+                    return res
+
+        # 2. Neural Seq2Seq Beam Decoding (with safe Chinese typing-habit normalization + optional v8/v9 Rime draft)
         rime_draft = ""
         is_clean_pure_zh = False
         if self.rime_engine is not None and (self.is_v9 or self.max_src_len >= 384):
@@ -359,7 +504,7 @@ class EngineV3:
                 raw_input=norm_in,
                 draft=rime_draft,
                 max_src_len=self.max_src_len,
-                max_ctx_toks=40,
+                max_ctx_toks=self.max_ctx_toks,
                 max_draft_toks=80,
             )
         else:
@@ -397,12 +542,13 @@ class EngineV3:
                 .replace("!", "！")
             )
             if not is_hallucination(raw_input, rime_clean):
-                if (not context) and self.rime_pure_zh_bonus > 0.0:
+                active_bonus = self.rime_pure_zh_bonus if (not context) else self.rime_ctx_zh_bonus
+                if active_bonus > 0.0:
                     existing = {t: lp for t, lp in beam_cands}
                     if rime_clean in existing:
-                        r_sc = existing[rime_clean] + self.rime_pure_zh_bonus
+                        r_sc = existing[rime_clean] + active_bonus
                     else:
-                        r_sc = self._score_candidate_with_mem(cross_k_1, cross_v_1, mask_arr, rime_clean) + self.rime_pure_zh_bonus
+                        r_sc = self._score_candidate_with_mem(cross_k_1, cross_v_1, mask_arr, rime_clean) + active_bonus
                     existing[rime_clean] = max(existing.get(rime_clean, -1e9), r_sc)
                     beam_cands = sorted(existing.items(), key=lambda kv: kv[1], reverse=True)
                 elif all(t != rime_clean for t, _ in beam_cands):
@@ -446,6 +592,10 @@ class EngineV3:
             clean_cands = [t for t, _ in filtered]
             reason_tag = "seq2seq_beam"
 
+        if jp_secondary:
+            for jc in jp_secondary:
+                if jc not in clean_cands:
+                    clean_cands.append(jc)
         if raw_input not in clean_cands:
             clean_cands.append(raw_input)
         pred = clean_cands[0] if clean_cands else raw_input

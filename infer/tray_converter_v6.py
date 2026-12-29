@@ -51,6 +51,7 @@ except Exception:
 import jieba
 from common.case_postproc import clean_cjk_stray_spaces, normalize_mixed_proper_nouns
 from common.en_complete import EnglishWordPredictor
+from common.l0_guard import VALID_PINYIN
 from common.norm_eval import has_cjk
 from common.settings_store import SettingsStore
 from common.span_shield import restore_cli_flag_spacing, run_with_span_shield
@@ -106,6 +107,8 @@ VK_OEM_PLUS = 0xBB    # = + (main keyboard)
 VK_OEM_COMMA = 0xBC   # , <
 VK_OEM_MINUS = 0xBD   # - _ (main keyboard)
 VK_OEM_PERIOD = 0xBE  # . >
+VK_ADD = 0x6B         # Numpad +
+VK_SUBTRACT = 0x6D    # Numpad -
 VK_OEM_2 = 0xBF       # / ?
 VK_OEM_4 = 0xDB       # [ {
 VK_OEM_6 = 0xDD       # ] }
@@ -350,10 +353,35 @@ _RE_HAS_VOWEL = re.compile(r"[aeiouüv]", re.IGNORECASE)
 
 
 def _set_below_normal():
+    """Keep interactive IME at ABOVE_NORMAL priority (never BELOW_NORMAL!) so Chrome/AV spikes never stall typing."""
     try:
-        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00004000)
+        # 0x00008000 = ABOVE_NORMAL_PRIORITY_CLASS (fallback NORMAL 0x20)
+        if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00008000):
+            kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00000020)
     except Exception:
         pass
+
+
+_SINGLE_INSTANCE_MUTEX = None
+
+
+def _acquire_single_instance_mutex(name: str = "Local\\FluxIME_SingleInstance_v11") -> bool:
+    """Prevent duplicate FluxIME backend/tray instances from ever coexisting."""
+    global _SINGLE_INSTANCE_MUTEX
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        h = k32.CreateMutexW(None, False, name)
+        err = ctypes.get_last_error()
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            if h:
+                k32.CloseHandle(h)
+            return False
+        _SINGLE_INSTANCE_MUTEX = h
+        return True
+    except Exception:
+        return True
 
 
 def _is_key_down(vk: int) -> bool:
@@ -456,10 +484,9 @@ def _get_monitor_work_rect(x: int, y: int, fg_hwnd: int = 0) -> Tuple[int, int, 
 
 
 def _move_popup_win32(win: tk.Toplevel, x: int, y: int, w: int, h: int):
-    """Move & resize popup via Win32 SetWindowPos so negative multi-monitor coordinates work reliably."""
+    """Move & resize popup via Win32 SetWindowPos so negative multi-monitor coordinates work with ZERO flash/jump."""
     try:
-        win.geometry(f"{int(w)}x{int(h)}")
-        win.update_idletasks()
+        win.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
         hwnd = win.winfo_id()
         parent = user32.GetParent(hwnd)
         target = parent if parent else hwnd
@@ -479,7 +506,19 @@ def _move_popup_win32(win: tk.Toplevel, x: int, y: int, w: int, h: int):
             pass
 
 
+_LAST_CARET_BY_HWND: Dict[int, Tuple[int, int]] = {}
+
+
 def _get_caret_or_cursor_pos(fg_hwnd: int) -> Tuple[int, int]:
+    win_rc = None
+    try:
+        if fg_hwnd:
+            rc = wintypes.RECT()
+            if user32.GetWindowRect(fg_hwnd, ctypes.byref(rc)) and (rc.right > rc.left) and (rc.bottom > rc.top):
+                win_rc = rc
+    except Exception:
+        pass
+
     try:
         if fg_hwnd:
             pid = wintypes.DWORD()
@@ -490,23 +529,29 @@ def _get_caret_or_cursor_pos(fg_hwnd: int) -> Tuple[int, int]:
                 if gti.hwndCaret and (gti.rcCaret.right > gti.rcCaret.left or gti.rcCaret.bottom > gti.rcCaret.top):
                     pt = wintypes.POINT(gti.rcCaret.left, gti.rcCaret.bottom)
                     if user32.ClientToScreen(gti.hwndCaret, ctypes.byref(pt)):
-                        # Allow negative coords for secondary monitors positioned left/above primary!
-                        if pt.x != 0 or pt.y != 0:
-                            return int(pt.x), int(pt.y) + 8
+                        # Reject bogus (0,0) or top-titlebar dummy carets reported transiently by Chromium/Electron!
+                        valid_pt = (pt.x != 0 or pt.y != 0)
+                        if valid_pt and win_rc is not None:
+                            if not (win_rc.left - 8 <= pt.x <= win_rc.right + 8 and win_rc.top + 24 <= pt.y <= win_rc.bottom + 8):
+                                valid_pt = False
+                        if valid_pt:
+                            pos = (int(pt.x), int(pt.y) + 8)
+                            _LAST_CARET_BY_HWND[fg_hwnd] = pos
+                            return pos
     except Exception:
         pass
+
+    # Reuse last valid caret in this exact window so a transient caret miss NEVER jumps popup to a mouse parked at top-right!
+    if fg_hwnd and fg_hwnd in _LAST_CARET_BY_HWND:
+        lx, ly = _LAST_CARET_BY_HWND[fg_hwnd]
+        if win_rc is None or (win_rc.left - 20 <= lx <= win_rc.right + 20 and win_rc.top <= ly <= win_rc.bottom + 20):
+            return lx, ly
+
     mx, my = _get_cursor_pos()
-    # If mouse was left on another monitor while typing in fg_hwnd via Alt+Tab, anchor to fg_hwnd's monitor!
-    try:
-        if fg_hwnd:
-            hm_fg = user32.MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST)
-            hm_pt = user32.MonitorFromPoint(wintypes.POINT(mx, my), MONITOR_DEFAULTTONEAREST)
-            if hm_fg and hm_pt and hm_fg != hm_pt:
-                rc = wintypes.RECT()
-                if user32.GetWindowRect(fg_hwnd, ctypes.byref(rc)):
-                    return int(rc.left + max(24, (rc.right - rc.left) // 4)), int(rc.top + max(60, (rc.bottom - rc.top) // 2))
-    except Exception:
-        pass
+    # If mouse is outside fg_hwnd (e.g. parked at screen top-right corner!) or on another monitor, anchor cleanly inside fg_hwnd!
+    if win_rc is not None:
+        if not (win_rc.left <= mx <= win_rc.right and win_rc.top + 36 <= my <= win_rc.bottom):
+            return int(win_rc.left + max(24, (win_rc.right - win_rc.left) // 4)), int(win_rc.top + max(60, (win_rc.bottom - win_rc.top) // 2))
     return mx + 14, my + 24
 
 
@@ -697,6 +742,52 @@ def _draw_round_rect(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: flo
     return canvas.create_polygon(pts, smooth=True, splinesteps=12, **kwargs)
 
 
+_RE_PURE_HANZI_SEG = re.compile(r"^[\u4e00-\u9fff]+$")
+
+
+def _segment_pinyin_syllables(py_str: str) -> List[str]:
+    """Segment a clean lowercase pinyin string (e.g. 'liuyun' or 'liu yun') into Mandarin syllables
+    using DP preferring the fewest (longest valid) syllables."""
+    s = (py_str or "").strip().lower()
+    if not s or not s.isascii():
+        return []
+    parts = [p for p in re.split(r"[\s']+", s) if p]
+    out: List[str] = []
+    for part in parts:
+        if not part.isalpha():
+            return []
+        n = len(part)
+        # dp[i] = (min_syllables_from_i, next_idx)
+        dp: List[Optional[Tuple[int, int]]] = [None] * (n + 1)
+        dp[n] = (0, n)
+        for i in range(n - 1, -1, -1):
+            best: Optional[Tuple[int, int]] = None
+            for j in range(min(n, i + 6), i, -1):
+                if part[i:j] in VALID_PINYIN and dp[j] is not None:
+                    cand = (dp[j][0] + 1, j)
+                    if best is None or cand[0] < best[0]:
+                        best = cand
+            dp[i] = best
+        if dp[0] is None:
+            return []
+        idx = 0
+        while idx < n:
+            nxt = dp[idx][1]  # type: ignore[index]
+            out.append(part[idx:nxt])
+            idx = nxt
+    return out
+
+
+def _consume_pinyin_prefix(py_str: str, n_hanzi: int) -> Optional[Tuple[str, str]]:
+    """If py_str cleanly segments into M > n_hanzi Mandarin syllables, return (consumed_py, remaining_py)."""
+    if n_hanzi <= 0:
+        return None
+    syls = _segment_pinyin_syllables(py_str)
+    if len(syls) <= n_hanzi:
+        return None
+    return ("".join(syls[:n_hanzi]), "".join(syls[n_hanzi:]))
+
+
 def _page_vk_pair(page_keys_mode: str) -> Tuple[int, int]:
     """Return (prev_vk, next_vk) for candidate paging."""
     if page_keys_mode == "minus_equal":
@@ -750,6 +841,8 @@ class LiveOverlayIME:
         # Live buffer & prediction state
         self.buf_lock = threading.Lock()
         self._buf: str = ""
+        self._locked_prefix: str = ""  # Prefix-committed Hanzi during partial word composition (e.g. "知" in "知 | yi")
+        self._locked_src_parts: List[Tuple[str, str]] = []  # [(consumed_py, chosen_zh), ...] for Backspace & auto-learn
         self._buf_preedit: bool = False
         self._buf_hwnd: int = 0
         self._buf_app: str = ""
@@ -765,6 +858,7 @@ class LiveOverlayIME:
         self._is_hidden_to_tray: bool = False
         self._tray_balloon_shown: bool = False
         self._quitting: bool = False
+        self.bridge_only_mode: bool = ("--bridge-only" in sys.argv)
         self.game_override_mode: bool = False
         self._bridge_srv: Optional[ImeBridgeServer] = None
 
@@ -796,8 +890,15 @@ class LiveOverlayIME:
         self._fg_lang_id: int = 0x0409
         self._fg_cn_ime_active: bool = False
 
+        is_v10_dir = (self.onnx_dir / "v9_model_config.json").exists() and (
+            "v10" in self.onnx_dir.name.lower()
+            or (
+                (self.onnx_dir / "v9_model_config.json").exists()
+                and json.loads((self.onnx_dir / "v9_model_config.json").read_text(encoding="utf-8")).get("enc_layers", 4) >= 8
+            )
+        )
         is_v9_dir = (self.onnx_dir / "v9_model_config.json").exists()
-        self._ver_tag = "v9.1-Qwen4L" if is_v9_dir else "v8.1-Synergy"
+        self._ver_tag = "v10.0-Qwen8L" if is_v10_dir else ("v9.2-Qwen4L" if is_v9_dir else "v8.1-Synergy")
         self.root.title(f"流韵输入法 · FluxIME {self._ver_tag}（纯CPU零显存 · 托盘常驻 · 游戏静默锁）")
         self.root.geometry("740x535")
         self.root.configure(bg=BG_APP)
@@ -1247,7 +1348,8 @@ class LiveOverlayIME:
         c.config(width=total_w, height=total_h)
 
         # ---- Draw Row 1: Pinyin + Page Indicator (< 1 / N >) ----
-        c.create_text(pad_x, y_row1 + 9, text=core, anchor="w", fill=TXT_MUTED, font=self.f_pinyin)
+        disp_core = f"{self._locked_prefix} | {core}" if self._locked_prefix else core
+        c.create_text(pad_x, y_row1 + 9, text=disp_core, anchor="w", fill=(PILL_AI if self._locked_prefix else TXT_MUTED), font=self.f_pinyin)
         if total_pages > 1:
             rx = total_w - pad_x
             # Right chevron '>' (next page)
@@ -1325,8 +1427,6 @@ class LiveOverlayIME:
     def _render_canvas_card(self, fg_hwnd: int):
         w, h = self._redraw_canvas()
         if not self.popup_visible:
-            self.popup.deiconify()
-            self.popup.update_idletasks()
             cx, cy = _get_caret_or_cursor_pos(fg_hwnd)
             ml, mt, mr, mb = _get_monitor_work_rect(cx, cy, fg_hwnd)
             x = min(max(ml + 10, cx), max(ml + 10, mr - w - 12))
@@ -1336,6 +1436,9 @@ class LiveOverlayIME:
             else:
                 y = max(mt + 10, cy)
             self._popup_pos = (x, y)
+            # Position BEFORE deiconify so ZERO frame ever flashes at (0,0) or screen corner!
+            self.popup.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
+            self.popup.deiconify()
             _move_popup_win32(self.popup, x, y, w, h)
             _apply_win11_noactivate_rounded(self.popup)
             self.popup_visible = True
@@ -1470,8 +1573,10 @@ class LiveOverlayIME:
                             self._game_chat_open = False
                             self._game_open_vk = 0
                             with self.buf_lock:
-                                if self._buf:
+                                if self._buf or self._locked_prefix:
                                     self._buf = ""
+                                    self._locked_prefix = ""
+                                    self._locked_src_parts = []
                                     self._buf_preedit = False
                                     self._last_space_ts = 0.0
                                     self.ev_queue.put(("HIDE", 0))
@@ -1490,8 +1595,12 @@ class LiveOverlayIME:
                         self._key_hits += 1
 
                         with self.buf_lock:
-                            if self._buf and (now - self._last_key_ts) > 10.0:
+                            # Generous 30s timeout while candidate popup is actively open (prevents auto-exit during paging!)
+                            idle_lim = 30.0 if (self.popup_visible or self._locked_prefix) else 12.0
+                            if (self._buf or self._locked_prefix) and (now - self._last_key_ts) > idle_lim:
                                 self._buf = ""
+                                self._locked_prefix = ""
+                                self._locked_src_parts = []
                                 self._buf_preedit = False
                                 self._last_space_ts = 0.0
                                 self.ev_queue.put(("HIDE", 0))
@@ -1563,8 +1672,10 @@ class LiveOverlayIME:
 
                         if ctrl_down or alt_down or win_down:
                             with self.buf_lock:
-                                if self._buf:
+                                if self._buf or self._locked_prefix:
                                     self._buf = ""
+                                    self._locked_prefix = ""
+                                    self._locked_src_parts = []
                                     self._buf_preedit = False
                                     self._last_space_ts = 0.0
                                     self.ev_queue.put(("HIDE", 0))
@@ -1573,36 +1684,45 @@ class LiveOverlayIME:
                         use_preedit = self.enable_preedit and (self._fg_kind == "normal")
 
                         # ---- Candidate paging, navigation & selection while card is open ----
-                        if self.popup_visible or (self._buf_preedit and self._buf):
+                        if self.popup_visible or (self._buf_preedit and (self._buf or self._locked_prefix)):
                             if vk == VK_ESCAPE:
                                 with self.buf_lock:
                                     self._buf = ""
+                                    self._locked_prefix = ""
+                                    self._locked_src_parts = []
                                     self._buf_preedit = False
                                     self._last_space_ts = 0.0
                                 self.ev_queue.put(("HIDE", 0))
                                 return 1
 
-                            # Page-Up / Page-Down via configured main-keyboard keys (default `-` / `+`=`=`)
+                            # Page-Up / Page-Down via configured main-keyboard keys (default `-` / `+`=`=`) + Numpad +/-
+                            # ALWAYS refresh `_last_key_ts = now` so extended multi-page browsing NEVER times out!
                             if self.popup_visible:
                                 prev_vk, next_vk = _page_vk_pair(self.page_keys_mode)
-                                if prev_vk and vk == prev_vk and not shift_down:
+                                if (prev_vk and vk == prev_vk and not shift_down) or vk == VK_SUBTRACT:
+                                    self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", -1))
                                     return 1
-                                # For '+' key (`=` key), allow BOTH `=` (unshifted) AND `+` (Shift+=)!
-                                if next_vk and vk == next_vk and (not shift_down or next_vk == VK_OEM_PLUS):
+                                # For '+' key (`=` key), allow BOTH `=` (unshifted), `+` (Shift+=), and Numpad `+`!
+                                if (next_vk and vk == next_vk and (not shift_down or next_vk == VK_OEM_PLUS)) or vk == VK_ADD:
+                                    self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", 1))
                                     return 1
                                 if vk == VK_PRIOR and not shift_down:
+                                    self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", -1))
                                     return 1
                                 if vk == VK_NEXT and not shift_down:
+                                    self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", 1))
                                     return 1
 
                             if vk in (VK_DOWN, VK_RIGHT) and not shift_down:
+                                self._last_key_ts = now
                                 self.ev_queue.put(("CYCLE", 1))
                                 return 1
                             if vk in (VK_UP, VK_LEFT) and not shift_down:
+                                self._last_key_ts = now
                                 self.ev_queue.put(("CYCLE", -1))
                                 return 1
 
@@ -1686,8 +1806,10 @@ class LiveOverlayIME:
 
                         if vk in (VK_RETURN, VK_HOME, VK_END, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_ESCAPE):
                             with self.buf_lock:
-                                if self._buf:
+                                if self._buf or self._locked_prefix:
                                     self._buf = ""
+                                    self._locked_prefix = ""
+                                    self._locked_src_parts = []
                                     self._buf_preedit = False
                                     self._last_space_ts = 0.0
                                     self.ev_queue.put(("HIDE", 0))
@@ -1695,12 +1817,18 @@ class LiveOverlayIME:
 
                         if vk == VK_BACK:
                             with self.buf_lock:
-                                if self._buf:
-                                    is_pe = self._buf_preedit
-                                    self._buf = self._buf[:-1]
+                                if self._buf or self._locked_src_parts:
+                                    is_pe = self._buf_preedit or bool(self._locked_src_parts)
+                                    if self._buf:
+                                        self._buf = self._buf[:-1]
+                                    if not self._buf and self._locked_src_parts:
+                                        prev_py, _prev_zh = self._locked_src_parts.pop()
+                                        self._locked_prefix = "".join(zh for _, zh in self._locked_src_parts)
+                                        self._buf = prev_py
+                                        self._buf_preedit = True
                                     self._last_key_ts = now
                                     self._last_space_ts = 0.0
-                                    if not self._buf:
+                                    if not self._buf and not self._locked_prefix:
                                         self._buf_preedit = False
                                         self.ev_queue.put(("HIDE", 0))
                                     elif is_pe or _should_show_live_popup(self._buf, self._fg_kind):
@@ -1934,11 +2062,11 @@ class LiveOverlayIME:
                 ev, arg = self.ev_queue.get_nowait()
                 if ev == "ENGINE_READY":
                     ms = float(arg)
-                    if not self._hook_ok:
+                    if (not self.bridge_only_mode) and (not self._hook_ok):
                         self._start_hook_thread()
-                    self._log(f"ENGINE_READY ms={ms:.0f}")
+                    self._log(f"ENGINE_READY ms={ms:.0f} bridge_only={self.bridge_only_mode}")
                     rime_tag = "+Rime词图" if self._rime_engine is not None else "纯神经"
-                    br_tag = "+小狼毫桥接" if self._bridge_srv is not None else ""
+                    br_tag = "+TSF原生壳纯后端(无键盘钩子)" if self.bridge_only_mode else ("+TSF/管道桥接" if self._bridge_srv is not None else "")
                     self.lbl_state.config(
                         text=f"✅ 流韵 FluxIME {self._ver_tag} ({rime_tag}{br_tag}) 就绪 ({ms:.0f}ms | 0MB显存)", fg=PILL_AI
                     )
@@ -2014,9 +2142,10 @@ class LiveOverlayIME:
         # - For v9-4L, long sentences (>20 chars) automatically use beam=1 (71ms P50 with identical 66.8% soft_em!)
         n = len(core)
         if getattr(self.engine, "is_v9", False):
-            beam = 14 if n <= 10 else (4 if n <= 20 else 1)
+            # Snappy live beam: Rime Lite supplies 105 single-char/word candidates, v11 CharLM handles pure-ZH DAG at beam=5!
+            beam = 5 if n <= 16 else (4 if n <= 28 else 1)
         else:
-            beam = 14 if n <= 12 else (6 if n <= 24 else 4)
+            beam = 6 if n <= 12 else 4
         res = run_with_span_shield(self.engine, core, context="", beam_size=beam, use_cache=True, cancel_fn=cancel_fn)
         if res.get("cancelled"):
             return [], "CANCELLED", float(res.get("latency_ms", 0.0))
@@ -2060,8 +2189,9 @@ class LiveOverlayIME:
                 seen2.add(top1[0])
                 merged.append(top1[0])
 
-        # Full multi-page dictionary homophone & single-character recall (up to 10 pages = 70 candidates!)
-        # Guarantees paging down (`=` / `+`) ALWAYS finds every homophone phrase and single Hanzi in Wanxiang!
+        # Full multi-page dictionary homophone & single-character recall (up to 15 pages = 105 candidates!)
+        # With strict phonetic validation for 1-syllable (`zu` -> 组/足/族/租/祖/阻) and 2-syllable (`zuka`/`liuyun`)
+        # clean pure pinyin so noisy neural beam hallucinations (`罪/4 组/足看/3 之一`) NEVER pollute Page 1/2!
         core_clean = core.strip()
         if (
             self._rime_engine is not None
@@ -2072,23 +2202,104 @@ class LiveOverlayIME:
             and all(("a" <= ch <= "z") or ch in ("'", " ") for ch in core_clean)
         ):
             try:
-                # For L0_EN_LOCK (e.g., short colliding words like "he", "me", "ai", "an"),
-                # keep English #1 untouched and append Chinese single-char/word homophones behind!
                 should_append_rime = (route != "L0_EN_LOCK") or (len(core_clean) <= 6 and " " not in core_clean)
                 if should_append_rime:
                     if hasattr(self._rime_engine, "decode_pinyin_all"):
-                        rime_all, _ = self._rime_engine.decode_pinyin_all(core_clean, limit=70)
+                        rime_all, _ = self._rime_engine.decode_pinyin_all(core_clean, limit=105)
                     else:
                         rime_all, _ = self._rime_engine.decode_pinyin(core_clean, top_k=30)
-                    for rc in rime_all:
-                        if rc and rc not in seen2:
-                            seen2.add(rc)
-                            merged.append(rc)
+                    syls_c = _segment_pinyin_syllables(core_clean)
+
+                    if len(syls_c) == 1 and hasattr(self._rime_engine, "decode_pinyin_all"):
+                        # 1-syllable pure pinyin (e.g. `zu`, `ka`, `zhi`, `yi`, `he`, `me`):
+                        # Use Rime's exact-pinyin 70 single characters as the authoritative Chinese list!
+                        exact_singles = [rc for rc in rime_all if rc and len(rc) == 1]
+                        exact_set = set(exact_singles)
+                        clean_1: List[str] = []
+                        seen_1 = set()
+                        # Preserve English #1 if L0_EN_LOCK (e.g. `he`, `me`, `ai`)
+                        if route == "L0_EN_LOCK" and top1 and not has_cjk(top1):
+                            clean_1.append(top1)
+                            seen_1.add(top1)
+                        elif top1 in exact_set:
+                            clean_1.append(top1)
+                            seen_1.add(top1)
+                        for ch in exact_singles:
+                            if ch not in seen_1:
+                                seen_1.add(ch)
+                                clean_1.append(ch)
+                        for en_w in (full_en + word_en[:2]):
+                            if en_w and en_w not in seen_1:
+                                seen_1.add(en_w)
+                                clean_1.append(en_w)
+                        if core_clean not in seen_1:
+                            clean_1.append(core_clean)
+                        merged = clean_1
+
+                    elif len(syls_c) == 2 and route != "L0_EN_LOCK" and hasattr(self._rime_engine, "decode_pinyin_all"):
+                        # 2-syllable clean pure pinyin (e.g. `zuka`, `liuyun`, `liuyun`, `nihao`):
+                        # Filter neural beam to strictly phonetically valid 2-char words (zero `足看`/`3 之一` noise!),
+                        # surface top exact 2-char words, then place first-syllable single chars (`租`, `知`) early
+                        # so users can compose custom words in 1-2 page flips!
+                        s1_chars, _ = self._rime_engine.decode_pinyin_all(syls_c[0], limit=70)
+                        s2_chars, _ = self._rime_engine.decode_pinyin_all(syls_c[1], limit=70)
+                        s1_set = {c for c in s1_chars if len(c) == 1}
+                        s2_set = {c for c in s2_chars if len(c) == 1}
+                        rime_2char = [rc for rc in rime_all if rc and len(rc) == 2]
+                        rime_2set = set(rime_2char)
+
+                        def _is_valid_2syl(w: str) -> bool:
+                            if w in rime_2set:
+                                return True
+                            return len(w) == 2 and (w[0] in s1_set) and (w[1] in s2_set)
+
+                        clean_2: List[str] = []
+                        seen_2 = set()
+                        # 1) Keep phonetically valid neural top candidates first (preserves neural context/word choice!)
+                        for nc in cands:
+                            if nc and _is_valid_2syl(nc) and nc not in seen_2:
+                                seen_2.add(nc)
+                                clean_2.append(nc)
+                        # 2) Top 14 exact-pinyin 2-char words from Rime (Pages 1-2)
+                        for rw in rime_2char[:14]:
+                            if rw not in seen_2:
+                                seen_2.add(rw)
+                                clean_2.append(rw)
+                        # 3) First-syllable single Hanzi right after top words (Pages 1-3: `租` on Page 1 for `zuka`, `知` on Page 3 for `liuyun`!)
+                        for fc in s1_chars[:70]:
+                            if fc and len(fc) == 1 and fc not in seen_2:
+                                seen_2.add(fc)
+                                clean_2.append(fc)
+                        # 4) Remaining rare 2-char words + English completions + raw fallback
+                        for rw in rime_2char[14:]:
+                            if rw not in seen_2:
+                                seen_2.add(rw)
+                                clean_2.append(rw)
+                        for en_w in (full_en + word_en[:2]):
+                            if en_w and en_w not in seen_2:
+                                seen_2.add(en_w)
+                                clean_2.append(en_w)
+                        if core_clean not in seen_2:
+                            clean_2.append(core_clean)
+                        merged = clean_2
+
+                    else:
+                        # 3+ syllable sentences or L0 short words: keep neural Top-K + append Rime words & 1st-syllable singles
+                        for rc in rime_all:
+                            if rc and rc not in seen2:
+                                seen2.add(rc)
+                                merged.append(rc)
+                        if len(syls_c) >= 2 and hasattr(self._rime_engine, "decode_pinyin_all"):
+                            first_chars, _ = self._rime_engine.decode_pinyin_all(syls_c[0], limit=70)
+                            for fc in first_chars:
+                                if fc and len(fc) == 1 and fc not in seen2:
+                                    seen2.add(fc)
+                                    merged.append(fc)
             except Exception:
                 pass
 
-        # Local self-learning promotion (up to 10 pages = 70 candidates for rich phrase & single-char paging!)
-        merged = self.user_freq.rerank(core, merged)[:70]
+        # Local self-learning promotion (up to 15 pages = 105 candidates for full words + first-syllable single chars!)
+        merged = self.user_freq.rerank(core, merged)[:105]
         return merged, route, ms
 
     def _run_live_predict(self, fg_hwnd: int):
@@ -2177,9 +2388,9 @@ class LiveOverlayIME:
             except Exception:
                 pass
         _win32_set_clip(text)
-        time.sleep(0.015)
+        time.sleep(0.010)
         _key_combo([VK_CONTROL, VK_V])
-        time.sleep(0.065)
+        time.sleep(0.040)
         if saved is not None:
             _win32_set_clip(saved)
 
@@ -2188,19 +2399,23 @@ class LiveOverlayIME:
             return
         with self.buf_lock:
             raw = self._buf
+            locked_p = self._locked_prefix
             target_hwnd = self._buf_hwnd
             app = self._buf_app
             self._buf = ""
+            self._locked_prefix = ""
+            self._locked_src_parts = []
             self._buf_preedit = False
             self._last_space_ts = 0.0
-        if not raw:
+        full_raw = locked_p + raw
+        if not full_raw:
             self._hide_card()
             return
         self.busy = True
         try:
             self._hide_card()
-            self._paste_via_win32(raw, target_hwnd)
-            self.lbl_last.config(text=f"[{app or 'app'} · 原文上屏] {raw}")
+            self._paste_via_win32(full_raw, target_hwnd)
+            self.lbl_last.config(text=f"[{app or 'app'} · 原文上屏] {full_raw}")
         finally:
             self.busy = False
 
@@ -2212,18 +2427,20 @@ class LiveOverlayIME:
             was_preedit = self._buf_preedit
             target_hwnd = self._buf_hwnd
             app = self._buf_app
-            self._buf = ""
-            self._buf_preedit = False
-            self._last_space_ts = 0.0
 
         core = raw.strip()
         if not core:
+            with self.buf_lock:
+                self._buf = ""
+                self._locked_prefix = ""
+                self._locked_src_parts = []
+                self._buf_preedit = False
+                self._last_space_ts = 0.0
             self._hide_card()
             return
 
         self.busy = True
         try:
-            self._hide_card()
             if self._pred_for_buf != core or not self.all_choices:
                 choices, route, ms = self._compute_candidates(core)
                 self.all_choices = choices
@@ -2234,15 +2451,58 @@ class LiveOverlayIME:
             if not (0 <= idx_zero < len(self.all_choices)):
                 idx_zero = 0
             chosen = self.all_choices[idx_zero]
-            lead_sp = raw[: len(raw) - len(raw.lstrip(" "))]
-            # Smart Single-Space English spacing:
-            #   Chinese (`不偏`) -> NO extra space (100% WeChat/Sogou feel)
-            #   Pure English (`hello`, `GPT`, `I`) -> KEEP trailing space so `hello world` flows naturally!
-            trail_en_sp = " " if (from_single_space and not has_cjk(chosen)) else ""
-            final_txt = lead_sp + chosen + trail_en_sp
 
-            if len(core) >= 2 and chosen != core:
-                self.user_freq.record(core, chosen)
+            # ---- Prefix-Commit Partial Word Composition (e.g. `liuyun` -> pick `知` -> keep `yi` -> pick `意` -> `流韵` + auto-learn!) ----
+            if (
+                was_preedit
+                and chosen
+                and _RE_PURE_HANZI_SEG.match(chosen)
+                and core.isascii()
+                and core.islower()
+            ):
+                split_res = _consume_pinyin_prefix(core, len(chosen))
+                if split_res is not None:
+                    consumed_py, rem_py = split_res
+                    with self.buf_lock:
+                        self._locked_src_parts.append((consumed_py, chosen))
+                        self._locked_prefix = "".join(zh for _, zh in self._locked_src_parts)
+                        self._buf = rem_py
+                        self._buf_preedit = True
+                        self._last_key_ts = time.monotonic()
+                        self._last_space_ts = 0.0
+                    self.selected_idx = 0
+                    self.hover_action = ("", -1)
+                    self._pred_for_buf = ""
+                    self.cur_core = rem_py
+                    self.busy = False
+                    self._run_live_predict(target_hwnd)
+                    return
+
+            # ---- Final commit (merges any locked prefix + current selection and auto-learns the full custom word!) ----
+            with self.buf_lock:
+                locked_parts = list(self._locked_src_parts)
+                locked_prefix = self._locked_prefix
+                self._buf = ""
+                self._locked_prefix = ""
+                self._locked_src_parts = []
+                self._buf_preedit = False
+                self._last_space_ts = 0.0
+
+            self._hide_card()
+            lead_sp = raw[: len(raw) - len(raw.lstrip(" "))] if not locked_prefix else ""
+            full_chosen = locked_prefix + chosen
+            full_src = "".join(p for p, _ in locked_parts) + core
+            # Smart Single-Space English spacing:
+            #   Chinese (`不偏`, `流韵`) -> NO extra space (100% WeChat/Sogou feel)
+            #   Pure English (`hello`, `GPT`, `I`) -> KEEP trailing space so `hello world` flows naturally!
+            trail_en_sp = " " if (from_single_space and not has_cjk(full_chosen)) else ""
+            final_txt = lead_sp + full_chosen + trail_en_sp
+
+            if len(full_src) >= 2 and full_chosen != full_src:
+                self.user_freq.record(full_src, full_chosen)
+                if locked_parts:
+                    # Explicit custom-word composition (`liuyun` -> `流韵`): give strong boost so it's #1 next time!
+                    self.user_freq.record(full_src, full_chosen)
 
             cur_hwnd = int(user32.GetForegroundWindow() or 0)
             if target_hwnd and cur_hwnd != target_hwnd:
@@ -2258,8 +2518,8 @@ class LiveOverlayIME:
             else:
                 time.sleep(0.015)
             self._paste_via_win32(final_txt, target_hwnd)
-            tag = "单空格" if from_single_space else ("不删字" if was_preedit else "直通")
-            self.lbl_last.config(text=f"[{app or 'app'} · {tag} · {self.cur_ms:.0f}ms] {core}  →  {chosen}")
+            tag = "自造词记住" if locked_parts else ("单空格" if from_single_space else ("不删字" if was_preedit else "直通"))
+            self.lbl_last.config(text=f"[{app or 'app'} · {tag} · {self.cur_ms:.0f}ms] {full_src}  →  {full_chosen}")
         finally:
             self.busy = False
 
@@ -2331,7 +2591,7 @@ def _locate_onnx_dir() -> Path:
                 p = APP_DIR / p
             if p.exists():
                 return p
-    for d in ("onnx_v9_full_4L", "onnx_v9_prod", "onnx_v8_prod", "onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod"):
+    for d in ("onnx_v10_8L", "onnx_v9_full_4L", "onnx_v9_prod", "onnx_v8_prod", "onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod"):
         p = APP_DIR / d
         if any(
             (p / fn).exists()
@@ -2342,16 +2602,17 @@ def _locate_onnx_dir() -> Path:
 
 
 def _locate_rime_engine():
-    """Auto-detect optional Rime Wanxiang + Octagram pack (`rime_pack/` beside EXE or dev `raw_cache/rime_lmdg/`).
-    Seamlessly returns None (pure 45M lightweight fallback) if the optional Rime pack is absent."""
+    """Auto-detect Rime Wanxiang dictionary pack (`rime_pack/` beside EXE or dev `raw_cache/rime_lmdg/`).
+    Works BOTH with the 19 MB Lite dictionary (no .gram needed!) and full Octagram packs."""
     if RimeOctagramEngine is None:
         return None
     candidates = [
         (APP_DIR / "rime_pack" / "rime.dll", APP_DIR / "rime_pack" / "wanxiang_ws"),
+        (APP_DIR / "raw_cache" / "rime_lmdg" / "librime_bin" / "dist" / "lib" / "rime.dll", APP_DIR / "raw_cache" / "rime_lmdg" / "wanxiang_lite_ws"),
         (APP_DIR / "raw_cache" / "rime_lmdg" / "librime_bin" / "dist" / "lib" / "rime.dll", APP_DIR / "raw_cache" / "rime_lmdg" / "wanxiang_ws"),
     ]
     for dll, ws in candidates:
-        if dll.exists() and (ws / "build" / "wanxiang.table.bin").exists() and (ws / "wanxiang-lts-zh-hans.gram").exists():
+        if dll.exists() and (ws / "build" / "wanxiang.table.bin").exists():
             try:
                 return RimeOctagramEngine(dll, ws, schema_id="wx_clean", min_log_level=2)
             except Exception:
@@ -2419,6 +2680,42 @@ def main():
             "beam_cancel_ok": bool(r6.get("cancelled")),
         }
         (APP_DIR / "_selftest_ok.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        return
+
+    if "--self-test" not in sys.argv:
+        if not _acquire_single_instance_mutex():
+            return
+
+    if "--bridge-only" in sys.argv:
+        # Pure silent headless TSF bridge daemon: ZERO Tk window, ZERO duplicate tray icon!
+        import signal
+        jieba.initialize()
+        ud = UserLexicon(APP_DIR / "user_dict.json")
+        uf = UserFreqStore(APP_DIR / "user_freq.json")
+        ep = EnglishWordPredictor(top_n=20000)
+        rime = _locate_rime_engine()
+        eng = EngineV3(onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5)
+        srv = ImeBridgeServer(eng, user_dict=ud, user_freq=uf, en_pred=ep)
+        srv.start()
+        stop_ev = threading.Event()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, lambda *_: stop_ev.set())
+            except Exception:
+                pass
+        try:
+            while not stop_ev.is_set():
+                stop_ev.wait(1.0)
+        finally:
+            try:
+                srv.stop()
+            except Exception:
+                pass
+            if rime is not None:
+                try:
+                    rime.close()
+                except Exception:
+                    pass
         return
 
     root = tk.Tk()
