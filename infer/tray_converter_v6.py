@@ -1143,6 +1143,11 @@ class LiveOverlayIME:
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right", padx=(0, 6))
         tk.Button(
+            btm, text="打开专项词库", command=self._open_dicts_dir,
+            bg="#283038", fg="#7EE787", relief="flat", padx=9, pady=3,
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        ).pack(side="right", padx=(0, 6))
+        tk.Button(
             btm, text="打开热词本", command=self._open_user_dict,
             bg="#283038", fg=TXT_MAIN, relief="flat", padx=9, pady=3,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
@@ -1152,6 +1157,31 @@ class LiveOverlayIME:
             bg="#283038", fg=PILL_AI, relief="flat", padx=9, pady=3,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right", padx=(0, 6))
+
+        # Quick-Add Personal/Domain Word Bar (`词条` + `拼音` -> appends directly to dicts/personal_quick.txt!)
+        qbar = tk.Frame(parent, bg=BG_PANEL, padx=10, pady=6, highlightbackground=BORDER_CARD, highlightthickness=1)
+        qbar.pack(fill="x", pady=(8, 0))
+        tk.Label(qbar, text="快捷加词：", fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        self.var_qword = tk.StringVar(value="")
+        self.var_qpy = tk.StringVar(value="")
+        tk.Entry(
+            qbar, textvariable=self.var_qword, width=14,
+            bg=BG_INPUT, fg=TXT_MAIN, insertbackground=PILL_AI, relief="flat",
+            highlightthickness=1, highlightbackground=BORDER_CARD, font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(4, 6))
+        tk.Label(qbar, text="拼音：", fg=TXT_MUTED, bg=BG_PANEL, font=("Microsoft YaHei UI", 9)).pack(side="left")
+        tk.Entry(
+            qbar, textvariable=self.var_qpy, width=16,
+            bg=BG_INPUT, fg=TXT_MAIN, insertbackground=PILL_AI, relief="flat",
+            highlightthickness=1, highlightbackground=BORDER_CARD, font=("Consolas", 9),
+        ).pack(side="left", padx=(4, 8))
+        tk.Button(
+            qbar, text="+ 加入个人词库", command=self._quick_add_dict_word,
+            bg="#1E3A36", fg=PILL_AI, relief="flat", padx=10, pady=2,
+            font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
+        ).pack(side="left")
+        self.lbl_qdict_info = tk.Label(qbar, text="例：流韵输入法 / liuyunshurufa", fg=TXT_DIM, bg=BG_PANEL, font=("Microsoft YaHei UI", 8))
+        self.lbl_qdict_info.pack(side="right")
 
     def _refresh_home_summary(self):
         cm_label = dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), "单空格 + Tab（搜狗/微信手感，推荐）")
@@ -1681,6 +1711,38 @@ class LiveOverlayIME:
             text=f"监听:{hk} (按键:{self._key_hits}) | 状态:{kb_tag} | 前台:{self._fg_exe or '-'} ({kind_zh}) | 缓冲:{cur_b!r}"
         )
         self.root.after(160, self._update_live_diag)
+
+    def _open_dicts_dir(self):
+        d = APP_DIR / "dicts"
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(d))
+        except Exception:
+            pass
+
+    def _quick_add_dict_word(self):
+        w = self.var_qword.get().strip()
+        py = self.var_qpy.get().strip().lower()
+        if len(w) < 2:
+            self.lbl_qdict_info.config(text="请输入至少 2 字词条", fg="#F0C674")
+            return
+        d = APP_DIR / "dicts"
+        d.mkdir(parents=True, exist_ok=True)
+        fp = d / "personal_quick.txt"
+        line = f"{w}\t{py}\t4.2\n" if py else f"{w}\n"
+        try:
+            with fp.open("a", encoding="utf-8") as f:
+                f.write(line)
+            if self.engine is not None and getattr(self.engine, "domain_lexicon", None) is not None:
+                self.engine.domain_lexicon.reload(force=True)
+                cnt = self.engine.domain_lexicon.total_entries
+                self.lbl_qdict_info.config(text=f"✅ 已添加「{w}」(当前共 {cnt} 条)", fg="#7EE787")
+            else:
+                self.lbl_qdict_info.config(text=f"✅ 已写入 personal_quick.txt：「{w}」", fg="#7EE787")
+            self.var_qword.set("")
+            self.var_qpy.set("")
+        except Exception as e:
+            self.lbl_qdict_info.config(text=f"写入失败: {e}", fg="#FF9B9B")
 
     def _open_user_dict(self):
         p = APP_DIR / "user_dict.json"
