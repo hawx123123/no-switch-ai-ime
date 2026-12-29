@@ -56,11 +56,14 @@
 
 ## Quick Start / 快速上手
 
-### Option 1: Windows One-Click GUI Package (Recommended — Zero `.bat`, Zero Python)
+### Option 1A: 绿色免安装「流韵输入助手」体验版（尝鲜零门槛推荐 — 双击即用，退出无痕！）
+1. Download **`FluxIME_v0.11.0_Windows_Portable_Assistant.zip`** from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) and unzip to any folder.
+2. Keep Windows on its built-in **English (`ENG`)** keyboard layout and double-click **`流韵输入助手_FluxIME.exe`** — type Chinese, English, or mixed sentences immediately with **zero `Shift` toggling**!
+3. **100% Zero-Footprint**: Writes zero registry keys, installs zero system DLLs, and adds no startup entries. If it's not for you, simply right-click the tray icon → **退出 (Quit)** and delete the folder!
+
+### Option 1B: Windows 含原生 TSF 壳旗舰版（长期主力推荐 — 零 `.bat` 图形配置）
 1. Download **`FluxIME_v0.11.0_Windows_DualTrack_Flagship_TSF.zip`** from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) and unzip to a local folder (e.g. `D:\FluxIME\`).
-2. Double-click **`FluxIME_一键安装配置.exe`**:
-   - **Recommended (Native Windows TSF IME)**: Click **「一键安装原生 TSF 输入法 + 开启静默开机自启」** → press `Win + Space` to switch to **流韵输入法** and start typing immediately (zero black console window, zero duplicate tray icon).
-   - **Portable No-Install Mode**: Click **「免安装：以独立便携托盘模式启动」** (keep Windows layout in `ENG`, includes multi-step prefix custom word composition).
+2. Double-click **`FluxIME_一键安装配置.exe`** → click **「一键安装原生 TSF 输入法 + 开启静默开机自启」** → press `Win + Space` to switch to **流韵输入法** and start typing immediately (zero black console window, zero duplicate tray icon).
 
 ### Option 2: Run from Source (Python 3.10+)
 ```bash
