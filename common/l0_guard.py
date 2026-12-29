@@ -170,7 +170,16 @@ def check_l0_passthrough(raw_input: str, context: str = "") -> Tuple[bool, str]:
         if _RE_CONST_IDENT.match(s):
             return (True, "const_ident")
         if _RE_CAMEL_IDENT.match(s):
-            return (True, "camel_ident")
+            # Do not lock glued Chinese pinyin + Brand strings like `huilaizaiWeChatshanglianxini` or `xianqumaibeiFlatWhiteshaobing`
+            m_lead = re.match(r"^([a-z]+)[A-Z]", s)
+            if not (
+                len(s) >= 14
+                and m_lead
+                and len(m_lead.group(1)) >= 6
+                and can_segment_pinyin(m_lead.group(1))
+                and zipf_frequency(m_lead.group(1), "en", wordlist="small") < 2.0
+            ):
+                return (True, "camel_ident")
         if _RE_SNAKE_IDENT.match(s):
             return (True, "snake_ident")
         if _RE_PURE_NOISE.match(s) or re.match(r"^(.)\1{5,}$", s):

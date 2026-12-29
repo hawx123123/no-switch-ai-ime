@@ -51,7 +51,7 @@ _BRAND_DISPLAY: Dict[str, str] = {
     "pdf": "PDF", "ppt": "PPT", "word": "Word", "excel": "Excel", "csv": "CSV", "json": "JSON",
     "yaml": "YAML", "xml": "XML", "html": "HTML", "css": "CSS", "http": "HTTP", "https": "HTTPS",
     "cpu": "CPU", "gpu": "GPU", "ram": "RAM", "vram": "VRAM", "ssd": "SSD", "usb": "USB",
-    "vpn": "VPN", "dns": "DNS", "ssh": "SSH", "git": "Git", "github": "GitHub", "docker": "Docker",
+    "vpn": "VPN", "dns": "DNS", "ssh": "SSH", "git": "git", "github": "GitHub", "docker": "Docker",
     "linux": "Linux", "windows": "Windows", "macos": "macOS", "ios": "iOS", "android": "Android",
     "python": "Python", "pytorch": "PyTorch", "onnx": "ONNX", "cuda": "CUDA", "rust": "Rust",
     "java": "Java", "node": "Node", "react": "React", "vue": "Vue", "vscode": "VSCode",
@@ -65,7 +65,28 @@ _BRAND_DISPLAY: Dict[str, str] = {
     "kfc": "KFC", "llm": "LLM", "rag": "RAG", "tsf": "TSF", "ime": "IME", "ui": "UI", "ux": "UX",
     "pr": "PR", "ok": "OK", "pc": "PC", "ps": "PS", "ae": "AE", "cli": "CLI", "ide": "IDE",
     "url": "URL", "wifi": "Wi-Fi", "email": "email", "code": "code", "test": "test",
+    "jira": "Jira", "boss": "boss", "log": "log", "review": "review", "build": "build",
+    "main": "main", "gym": "Gym", "imax": "IMAX", "brunch": "brunch", "ai": "AI", "gui": "GUI",
+    "bi": "BI", "go": "Go", "run": "run", "pin": "pin", "ban": "ban", "die": "die", "fan": "fan",
+    "rebase": "rebase", "fetch": "fetch", "push": "push", "merge": "merge", "commit": "commit",
+    "kubectl": "kubectl", "nginx": "Nginx", "redis": "Redis", "mysql": "MySQL", "sqlite": "SQLite",
 }
+
+# Dual-use short English/tech tokens that collide with valid Chinese pinyin syllables
+_DUAL_EN_PY_COLLIDE: Set[str] = {
+    "ai", "bi", "gui", "go", "he", "me", "fan", "can", "man", "run", "pin", "ban", "die",
+    "an", "in", "to", "do", "no", "so", "up", "on", "at", "be", "we", "is", "it", "as",
+    "or", "my", "by", "ok", "pr", "ui", "ux", "pc", "ps", "ae", "js", "ts", "db", "os", "ip", "id",
+}
+
+# CamelCase / brand / digit-unit pattern for splitting glued mixed strings (e.g. `womingtian9diankaiZoomhuiyi`)
+_RE_GLUED_MIXED_SPLIT = re.compile(
+    r"(macOS|iPhone|iPad|iOS|MacBook|AirPods|WeChat|YouTube|GitHub|VSCode|ChatGPT|OpenAI|PyTorch|AutoCAD|FastAPI|DeepSeek|TypeC|PostgreSQL|JavaScript|TypeScript|MySQL|SQLite|PowerPoint|OneNote|LinkedIn|PlayStation|CrashLoopBackOff|useEffect"
+    r"|[A-Z]{2,}[0-9]+[a-zA-Z]?"
+    r"|[0-9]+(?:am|pm|AM|PM|MB|GB|TB|KB|ms|Hz|GHz|[pPkK](?![a-z]))?"
+    r"|[A-Z]{2,}(?=[A-Z][a-z]|[a-z0-9]|$)"
+    r"|[A-Z][a-z]+)"
+)
 
 
 class V12UnifiedDecoder:
@@ -95,10 +116,15 @@ class V12UnifiedDecoder:
         self.py_to_ids: Dict[str, np.ndarray] = {
             k: np.array(v, dtype=np.int64) for k, v in vobj["py_to_ids"].items() if v
         }
+        # Alias ü->u spellings (`lue`->`lve`, `nue`->`nve`) so `gonglue` NEVER yields `<UNK>`!
+        for _u_key, _v_key in (("lue", "lve"), ("nue", "nve")):
+            if _u_key not in self.py_to_ids and _v_key in self.py_to_ids:
+                self.py_to_ids[_u_key] = self.py_to_ids[_v_key]
         self.init_to_ids: Dict[str, np.ndarray] = {
             k: np.array(v, dtype=np.int64) for k, v in vobj.get("init_to_ids", {}).items() if v
         }
-        self.valid_pinyin: Set[str] = (set(self.py_to_ids.keys()) | set(_DEFAULT_VALID_PINYIN)) - {
+        # Strictly restrict `valid_pinyin` to syllables that ACTUALLY exist in `self.py_to_ids` (zero `<UNK>` edges!)
+        self.valid_pinyin: Set[str] = set(self.py_to_ids.keys()) - {
             "m", "n", "ng", "r", "hm", "hng"
         }
         self.valid_prefixes: Set[str] = {syl[:k] for syl in self.valid_pinyin for k in range(1, len(syl))}
@@ -312,6 +338,46 @@ class V12UnifiedDecoder:
     # ------------------------------------------------------------------
     # Mode 1: Unified Dual-Lane (Chinese Pinyin + English BPE + Lexicon Shortcuts) DAG
     # ------------------------------------------------------------------
+    def _can_segment_full_pinyin(self, s: str) -> bool:
+        n = len(s)
+        if n == 0 or not s.isalpha():
+            return False
+        vp = self.valid_pinyin
+        can = [False] * (n + 1)
+        can[n] = True
+        for i in range(n - 1, -1, -1):
+            for j in range(min(n, i + 6), i, -1):
+                if s[i:j] in vp and can[j]:
+                    can[i] = True
+                    break
+        return can[0]
+
+    def _split_glued_mixed_token(self, wp: str) -> List[str]:
+        """Split a glued ZH+Brand/Digit string like `womingtian9diankaiZoomhuiyi` or `xianqumaibeiFlatWhiteshaobing`
+        into clean Chinese pinyin runs + verbatim Brand/Digit tokens (never corrupting real EN words)."""
+        raw_pieces = [x for x in _RE_GLUED_MIXED_SPLIT.split(wp) if x]
+        if len(raw_pieces) < 2:
+            return [wp]
+        refined: List[str] = []
+        for pc in raw_pieces:
+            # Handle greedy `[A-Z][a-z]+` that swallowed trailing lowercase Mandarin pinyin (e.g. `Zoomhuiyi`, `Mainfenzhi`, `Pythonxieleyigejiaoben`)
+            if len(pc) >= 5 and pc[0].isupper() and pc[1:].islower() and pc.lower() not in self.en_lex:
+                split_done = False
+                for k in range(min(len(pc) - 2, 14), 1, -1):
+                    head_low = pc[:k].lower()
+                    tail = pc[k:]
+                    if (head_low in self.en_lex or head_low in _BRAND_DISPLAY) and self._can_segment_full_pinyin(tail):
+                        refined.append(pc[:k])
+                        refined.append(tail)
+                        split_done = True
+                        break
+                if not split_done:
+                    refined.append(pc)
+            else:
+                refined.append(pc)
+        has_py_run = any(x.islower() and x.isalpha() and len(x) >= 3 and self._can_segment_full_pinyin(x) for x in refined)
+        return refined if (len(refined) >= 2 and has_py_run) else [wp]
+
     def _build_dual_lane_edges(
         self,
         raw_input: str,
@@ -325,9 +391,24 @@ class V12UnifiedDecoder:
         s_raw = (raw_input or "").strip()
         if not s_raw:
             return 0, []
-        # Tokenize on spaces/apostrophes while preserving original casing for Lane-2 English detection!
-        raw_parts = [p for p in re.split(r"[\s']+", s_raw) if p]
-        if not raw_parts or not all(p.isalnum() for p in raw_parts):
+        # Tokenize on whitespace; split apostrophe ONLY inside pure-lowercase pinyin (`xi'an`), NOT `don't`/`I'm`!
+        # Also split glued mixed ZH+CamelCase/ALLCAPS/Digit tokens (`womingtian9diankaiZoomhuiyi`) cleanly!
+        ws_parts = [p for p in re.split(r"\s+", s_raw) if p]
+        raw_parts: List[str] = []
+        for wp in ws_parts:
+            if "'" in wp and wp.replace("'", "").islower() and wp.replace("'", "").isalpha():
+                raw_parts.extend([q for q in wp.split("'") if q])
+            elif (
+                allow_en_lane
+                and len(wp) >= 8
+                and wp.isalnum()
+                and any("a" <= ch <= "z" for ch in wp)
+                and (any("A" <= ch <= "Z" for ch in wp) or any("0" <= ch <= "9" for ch in wp))
+            ):
+                raw_parts.extend(self._split_glued_mixed_token(wp))
+            else:
+                raw_parts.append(wp)
+        if not raw_parts:
             return 0, []
 
         vp = self.valid_pinyin
@@ -336,6 +417,12 @@ class V12UnifiedDecoder:
         compact_all = "".join(low_parts)
         edges: List[List[DagEdge]] = [[] for _ in range(total_len)]
         sp_id = self.tok_to_id.get(" ")
+
+        # Helper: determine whether token `p_idx` is a pure Lane-2 English/Verbatim token (for clean spacing without beam duplication!)
+        def _is_pure_en_tok(orig: str, low: str) -> bool:
+            return any("A" <= ch <= "Z" for ch in orig) or (not orig.isalpha()) or (low in self.en_lex and low not in vp)
+
+        prev_was_en = False
 
         # Lane 3: Pluggable `dicts/` personal & domain lexicon shortcut edges
         lex_edges: List[List[DagEdge]] = [[] for _ in range(total_len)]
@@ -350,50 +437,67 @@ class V12UnifiedDecoder:
         for p_idx, (orig_p, part) in enumerate(zip(raw_parts, low_parts)):
             n = len(part)
             has_upper = any("A" <= ch <= "Z" for ch in orig_p)
+            is_non_alpha_verbatim = (not orig_p.isalpha())
+            cur_is_pure_en = _is_pure_en_tok(orig_p, part) or (prev_was_en and part in _DUAL_EN_PY_COLLIDE)
+            # Emit EXACTLY ONE spacing form per Lane-2 token (space ONLY between consecutive EN/digit tokens!)
+            # Eliminates 2^K duplicate beam forks & `by_plen` fragmentation (3-4x faster + zero beam starvation!).
+            use_leading_sp = (p_idx > 0) and prev_was_en and (sp_id is not None)
             # Candidate edges for this part
             cand_e: List[List[DagEdge]] = [[] for _ in range(n)]
 
-            # 1) Lane 1: Exact Mandarin full-syllable edges (skip if user typed explicit uppercase brand like `PyTorch`)
-            if not has_upper and part.isalpha():
+            # 1) Lane 1: Exact Mandarin full-syllable edges (only for pure-lowercase alphabetic tokens)
+            if (not has_upper) and (not is_non_alpha_verbatim):
                 for i in range(n):
                     for j in range(min(n, i + 6), i, -1):
                         sub = part[i:j]
                         if sub in vp:
                             cand_e[i].append((j, sub, True, 0.0, None))
 
-            # 2) Lane 2: English/Brand atomic BPE edges
+            # 2) Lane 2: English/Brand/Alphanumeric/Hyphenated atomic BPE edges
             if allow_en_lane:
-                # 2a) Whole-token English / explicit uppercase match (`Starbucks`, `bug`, `he`, `can`, `fan`, `PyTorch`)
-                if has_upper or part in self.en_lex:
-                    forms = []
-                    if has_upper:
-                        u_ids = tuple(self.encode_text(orig_p))
-                        if u_ids and self.unk_id not in u_ids:
-                            forms.append((orig_p, u_ids))
-                    for disp, f_ids in self.en_lex.get(part, []):
-                        if all(f_ids != x[1] for x in forms):
-                            forms.append((disp, f_ids))
-                    for disp, f_ids in forms[:2]:
-                        # If preceded by another token in spaced mixed input, allow natural leading space variant too
-                        cand_e[0].append((n, None, True, 0.0, f_ids))
-                        if p_idx > 0 and sp_id is not None:
-                            cand_e[0].append((n, None, True, 0.0, (sp_id,) + f_ids))
+                # 2a) Verbatim explicit-uppercase or non-alpha tokens (`Discord`, `Type-C`, `Wi-Fi`, `7:30am`, `9pm`, `4K`, `4090`, `PDF`)
+                if has_upper or is_non_alpha_verbatim:
+                    u_ids = tuple(self.encode_text(orig_p))
+                    if u_ids and self.unk_id not in u_ids:
+                        emit_ids = ((sp_id,) + u_ids) if use_leading_sp else u_ids
+                        cand_e[0].append((n, None, True, 0.0, emit_ids))
+                elif part in self.en_lex:
+                    # Pure lowercase English word: inject when NOT valid Chinese pinyin, OR multi-token STRONG_EN / dual-collision word
+                    if part not in vp:
+                        for disp, f_ids in self.en_lex.get(part, [])[:1]:
+                            emit_ids = ((sp_id,) + f_ids) if use_leading_sp else f_ids
+                            cand_e[0].append((n, None, True, 0.0, emit_ids))
+                    elif len(raw_parts) >= 3 and (part in STRONG_EN_WORDS or part in _DUAL_EN_PY_COLLIDE):
+                        for disp, f_ids in self.en_lex.get(part, [])[:1]:
+                            emit_ids = ((sp_id,) + f_ids) if use_leading_sp else f_ids
+                            # Slight -0.8 prior so normal Chinese phrases never flip to EN unless context strongly favors EN
+                            cand_e[0].append((n, None, True, -0.8, emit_ids))
 
                 # 2b) Glued non-pinyin English/Brand spans inside a longer lowercase string (`xiufubug`, `gaibug`, `wokaifapython`)
-                if (not has_upper) and n >= 5 and part.isalpha():
-                    for i in range(n):
-                        for j in range(min(n, i + 14), i + 1, -1):
-                            if i == 0 and j == n:
-                                continue
-                            sub = part[i:j]
-                            if sub in _BRAND_DISPLAY or (len(sub) >= 3 and sub in self.en_lex and sub not in vp):
-                                # Only allow non-pinyin English words inside glued strings to keep pure Chinese 100% clean
+                #     Strictly gated to curated `_BRAND_DISPLAY` or len>=5 non-pinyin English words so 3-letter
+                #     fragments (`int`, `and`, `for`, `out`) NEVER corrupt pure-Chinese glued sentences!
+                if (not has_upper) and (not is_non_alpha_verbatim) and n >= 5:
+                    # Only activate glued EN detection if `part` is NOT 100% pure full-syllable Chinese pinyin!
+                    can_zh = [False] * (n + 1)
+                    can_zh[n] = True
+                    for ii in range(n - 1, -1, -1):
+                        for jj in range(min(n, ii + 6), ii, -1):
+                            if part[ii:jj] in vp and can_zh[jj]:
+                                can_zh[ii] = True
+                                break
+                    if not can_zh[0]:
+                        for i in range(n):
+                            for j in range(min(n, i + 14), i + 1, -1):
+                                if i == 0 and j == n:
+                                    continue
+                                sub = part[i:j]
                                 if sub in vp:
                                     continue
-                                for disp, f_ids in self.en_lex.get(sub, [])[:1]:
-                                    cand_e[i].append((j, None, True, 0.0, f_ids))
-                                    if i > 0 and sp_id is not None:
-                                        cand_e[i].append((j, None, True, 0.0, (sp_id,) + f_ids))
+                                if sub in _BRAND_DISPLAY or (len(sub) >= 5 and sub in self.en_lex):
+                                    for disp, f_ids in self.en_lex.get(sub, [])[:1]:
+                                        cand_e[i].append((j, None, True, 0.0, f_ids))
+
+            prev_was_en = cur_is_pure_en
 
             # 3) Lane 3: Pluggable lexicon shortcut edges inside this part
             for i in range(n):
@@ -564,10 +668,12 @@ class V12UnifiedDecoder:
                 return ([], (time.perf_counter() - t0) * 1000.0)
 
             pos_cap = beam0 if pos in first_pos_set else beam_size
-            # When comparing pure-Hanzi vs EN BPE paths at the SAME keystroke prefix `s[:pos]`,
-            # sort by exact joint log P (never divide by token count, per Reviewer #1 audit!)
-            # with a tiny Hanzi-split tiebreaker only if lengths differ by 1 within pure-ZH!
-            bkt.sort(key=lambda x: x[0], reverse=True)
+            # Pure-Hanzi buckets use length-norm (alpha=0.65) so `xi'an`/`fang'an` multi-char splits aren't starved;
+            # mixed ZH+EN buckets compare exact joint log P (avoiding Hanzi vs BPE token-count distortion!).
+            if not allow_en_lane or all(all(tid < self.en_subword_start for tid in it[1]) for it in bkt):
+                bkt.sort(key=lambda x: x[0] / (len(x[1]) ** 0.65), reverse=True)
+            else:
+                bkt.sort(key=lambda x: x[0], reverse=True)
             kept: List[Tuple[float, List[int], np.ndarray, np.ndarray]] = []
             seen_s = set()
             for item in bkt:
@@ -654,11 +760,11 @@ class V12UnifiedDecoder:
             [self.bos_id, self.ctx_id]
             + self.encode_text(ctx_tail)
             + [self.raw_id]
-            + self.encode_text(raw_input[:64])
+            + self.encode_text(raw_input[:160])
             + [self.out_id]
         )
-        if len(prompt_ids) >= self.max_seq_len - 8:
-            prompt_ids = prompt_ids[-(self.max_seq_len - 40) :]
+        if len(prompt_ids) >= self.max_seq_len - 16:
+            prompt_ids = prompt_ids[-(self.max_seq_len - 48) :]
 
         inp0 = np.array([prompt_ids], dtype=np.int64)
         pk0 = np.zeros((self.n_layers, 1, self.n_kv_heads, 0, self.head_dim), dtype=np.float32)
@@ -679,7 +785,7 @@ class V12UnifiedDecoder:
             else:
                 beams.append((sc, [tid_i], pk, pv))
 
-        step_lim = max_steps if max_steps is not None else min(44, max(12, len(raw_input) + 8))
+        step_lim = max_steps if max_steps is not None else min(96, max(16, len(raw_input) + 12))
         for _ in range(step_lim - 1):
             if not beams:
                 break
@@ -726,3 +832,153 @@ class V12UnifiedDecoder:
             if len(out) >= beam_size:
                 break
         return (out, (time.perf_counter() - t0) * 1000.0)
+
+    # ------------------------------------------------------------------
+    # Unified Dual-Mode Entry (L0 Passthrough + Clause-Aware Mode 1 DAG + Mode 2 Denoiser)
+    # ------------------------------------------------------------------
+    def _decode_single_clause(
+        self,
+        clause: str,
+        context: str = "",
+        beam_size: int = 6,
+        use_incremental: bool = False,
+        cancel_fn=None,
+    ) -> Tuple[List[Tuple[str, float]], str]:
+        """Decode one punctuation-free clause using Mode 1 (Dual-Lane DAG) or Mode 2 (Prefix-LM Denoiser)."""
+        from common.l0_guard import check_l0_passthrough
+
+        cl = clause.strip()
+        if not cl:
+            return ([("", 0.0)], "V12_EMPTY")
+        locked, _ = check_l0_passthrough(cl, context=context)
+        if locked:
+            return ([(cl, 0.0)], "L0_EN_LOCK")
+
+        # Double-space typo stream -> Mode 2 Prefix-LM Denoiser
+        if "  " not in cl:
+            tot_l, edges = self._build_dual_lane_edges(cl, allow_en_lane=True, use_lexicon=True)
+            # Identify non-full (initial/prefix) fragments; during live incremental typing (`use_incremental=True`),
+            # a single trailing incomplete syllable prefix (`womingt` -> `t`) is normal mid-keystroke input and MUST
+            # stay on fast 15ms Mode-1 KV-cache instead of triggering Mode-2!
+            non_full_positions = [
+                (pos, nxt_p, syl)
+                for pos, row in enumerate(edges)
+                for nxt_p, syl, is_f, _, fids in row
+                if (not is_f) and (fids is None)
+            ]
+            only_trailing_live_prefix = (
+                use_incremental
+                and len(non_full_positions) == 1
+                and non_full_positions[0][1] == tot_l
+                and (non_full_positions[0][2] or "") in self.valid_prefixes
+            )
+            if tot_l > 0 and edges and edges[0] and (not non_full_positions or only_trailing_live_prefix):
+                res, _ = self.decode_dual_lane_beam(
+                    cl,
+                    context=context,
+                    beam_size=beam_size,
+                    allow_en_lane=True,
+                    use_incremental=use_incremental,
+                    cancel_fn=cancel_fn,
+                )
+                if res:
+                    return (res, "V12_MODE1_DUAL_DAG")
+
+        res2, _ = self.decode_prefix_denoise(
+            cl, context=context, beam_size=min(4, beam_size), cancel_fn=cancel_fn
+        )
+        if res2:
+            return (res2, "V12_MODE2_PREFIX_DENOISE")
+        return ([(cl, 0.0)], "V12_FALLBACK_RAW")
+
+    def decode_unified(
+        self,
+        raw_input: str,
+        context: str = "",
+        beam_size: int = 6,
+        use_incremental: bool = False,
+        cancel_fn=None,
+    ) -> Dict[str, object]:
+        """End-to-end single-brain decode: L0 Guard -> Clause-Aware Dual-Lane Mode 1 -> Mode 2 Denoiser."""
+        from common.l0_guard import check_l0_passthrough
+
+        t0 = time.perf_counter()
+        locked, reason = check_l0_passthrough(raw_input, context=context)
+        if locked:
+            return {
+                "pred": raw_input,
+                "candidates": [raw_input],
+                "route": "L0_EN_LOCK",
+                "reason": reason,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        # Split on clause-boundary punctuation:
+        #   - `, ; ? ! ， ； ？ ！ 。` anywhere (except comma inside digits like `1,000`), even without trailing space!
+        #   - `.` ONLY when followed by whitespace or end-of-string (preserving `127.0.0.1`, `v1.2`, `requirements.txt`).
+        try:
+            from common.case_postproc import normalize_mixed_proper_nouns
+        except Exception:
+            normalize_mixed_proper_nouns = None  # type: ignore
+
+        tokens = re.split(r"((?<!\d),(?!\d)|[;?!，；？！。]+|\.(?=\s|$))", raw_input)
+        if len(tokens) == 1:
+            res, route = self._decode_single_clause(
+                raw_input, context=context, beam_size=beam_size, use_incremental=use_incremental, cancel_fn=cancel_fn
+            )
+            cands = [t for t, _ in res if t] or [raw_input]
+            if normalize_mixed_proper_nouns is not None and route != "L0_EN_LOCK":
+                cands = [normalize_mixed_proper_nouns(c, raw_input) for c in cands]
+            if raw_input not in cands:
+                cands.append(raw_input)
+            return {
+                "pred": cands[0],
+                "candidates": cands,
+                "route": route,
+                "reason": route.lower(),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        _PUNC_ZH = {",": "，", ".": "。", "?": "？", "!": "！", ";": "；"}
+        cur_ctx = context or ""
+        out_parts: List[str] = []
+        routes: List[str] = []
+        last_had_cjk = False
+        for idx, tok in enumerate(tokens):
+            if not tok:
+                continue
+            if idx % 2 == 1:
+                # Punctuation separator
+                if last_had_cjk and len(tok) == 1 and tok in _PUNC_ZH:
+                    p_out = _PUNC_ZH[tok]
+                else:
+                    p_out = tok
+                out_parts.append(p_out)
+                cur_ctx = (cur_ctx + p_out)[-self.fixed_max_ctx :]
+            else:
+                st = tok.strip()
+                if not st:
+                    continue
+                res, rt = self._decode_single_clause(
+                    st, context=cur_ctx, beam_size=beam_size, use_incremental=False, cancel_fn=cancel_fn
+                )
+                dec = res[0][0] if res else st
+                if normalize_mixed_proper_nouns is not None and rt != "L0_EN_LOCK":
+                    dec = normalize_mixed_proper_nouns(dec, st)
+                if out_parts and not last_had_cjk and out_parts[-1][-1] in ",;.!?":
+                    out_parts.append(" ")
+                out_parts.append(dec)
+                routes.append(rt)
+                last_had_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in dec)
+                cur_ctx = (cur_ctx + dec)[-self.fixed_max_ctx :]
+
+        final_txt = "".join(out_parts) or raw_input
+        cands = [final_txt] if final_txt == raw_input else [final_txt, raw_input]
+        main_rt = routes[0] if len(set(routes)) == 1 else "V12_MULTI_CLAUSE"
+        return {
+            "pred": final_txt,
+            "candidates": cands,
+            "route": main_rt,
+            "reason": "clause_unified",
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }

@@ -31,6 +31,10 @@ try:
 except Exception:
     V11CharLMPinyinDecoder = None  # type: ignore
     segment_pinyin_flexible = None  # type: ignore
+try:
+    from infer.v12_unified_decoder import V12UnifiedDecoder
+except Exception:
+    V12UnifiedDecoder = None  # type: ignore
 
 # Safe zero-false-positive Chinese typing habit normalizer (runs ONLY after L0 guard allows conversion):
 # 1. j/q/x/y + v -> u (e.g. qvan -> quan, xve -> xue, jve -> jue, yvn -> yun): never occurs in English words.
@@ -277,14 +281,28 @@ class EngineV3:
         domain_lexicon=None,
     ):
         self.onnx_dir = Path(onnx_dir)
-        self.is_v9 = (self.onnx_dir / "v9_model_config.json").exists()
-        if self.is_v9:
+        self.is_v12 = (
+            V12UnifiedDecoder is not None
+            and (self.onnx_dir / "v12_unified_config.json").exists()
+            and (
+                (self.onnx_dir / "v12_unified_int8.onnx").exists()
+                or (self.onnx_dir / "v12_unified_fp32.onnx").exists()
+            )
+        )
+        self.is_v9 = (not self.is_v12) and (self.onnx_dir / "v9_model_config.json").exists()
+        self.v12_decoder = None
+        if self.is_v12:
+            self.cfg = json.loads((self.onnx_dir / "v12_unified_config.json").read_text(encoding="utf-8"))
+            self.enc_tok = None
+            self.dec_tok = None
+        elif self.is_v9:
             self.cfg = json.loads((self.onnx_dir / "v9_model_config.json").read_text(encoding="utf-8"))
             self.enc_tok = V9SpanAwareEncoderTokenizer.load(self.onnx_dir / "v9_enc_vocab.json")
+            self.dec_tok = DecoderTokenizer.load(self.onnx_dir)
         else:
             self.cfg = json.loads((self.onnx_dir / "model_config.json").read_text(encoding="utf-8"))
             self.enc_tok = EncoderTokenizer.load(self.onnx_dir / "encoder_vocab.json")
-        self.dec_tok = DecoderTokenizer.load(self.onnx_dir)
+            self.dec_tok = DecoderTokenizer.load(self.onnx_dir)
         self.beam_size = beam_size
         self.cache_size = cache_size
         self.rime_engine = rime_engine
@@ -318,6 +336,25 @@ class EngineV3:
                     except Exception:
                         self.domain_lexicon = None
                     break
+        self.max_src_len = int(self.cfg.get("max_src_len", 256))
+        self.max_ctx_toks = int(self.cfg.get("max_ctx_toks", 40))
+        self._cache: OrderedDict[Tuple[str, str, int], Dict[str, object]] = OrderedDict()
+
+        if self.is_v12:
+            # Single-Brain v12.0 Unified Mode: ONE single 87 MB ONNX session (ZERO v9.0, ZERO v11!)
+            self.v12_decoder = V12UnifiedDecoder(
+                self.onnx_dir, num_threads=num_threads, lexicon=self.domain_lexicon
+            )
+            self.charlm_decoder = self.v12_decoder
+            self.enc_sess = None
+            self.dec_sess = None
+            self.rerank_sess = None
+            self.rerank_tok = None
+            self.alpha_a = 1.0
+            self.beta_b = 0.0
+            self.warmup()
+            return
+
         self.charlm_decoder = charlm_decoder
         if self.charlm_decoder is None and enable_charlm and V11CharLMPinyinDecoder is not None:
             for cand_clm in (
@@ -333,9 +370,6 @@ class EngineV3:
                     except Exception:
                         self.charlm_decoder = None
                     break
-        self.max_src_len = int(self.cfg.get("max_src_len", 256))
-        self.max_ctx_toks = int(self.cfg.get("max_ctx_toks", 40))
-        self._cache: OrderedDict[Tuple[str, str, int], Dict[str, object]] = OrderedDict()
 
         so = ort.SessionOptions()
         so.intra_op_num_threads = num_threads
@@ -619,9 +653,60 @@ class EngineV3:
             elif jp_mode == "SECONDARY" and jp_cands:
                 jp_secondary = jp_cands
 
+        # 1.6 Single-Brain v12.0 Unified Dual-Mode Path (ONE 87 MB ONNX, ZERO v9.0, ZERO v11!)
+        norm_in = normalize_neural_input(raw_input)
+        if self.is_v12 and self.v12_decoder is not None:
+            if cancel_fn is not None and cancel_fn():
+                return {
+                    "pred": raw_input,
+                    "candidates": [raw_input],
+                    "route": "CANCELLED",
+                    "reason": "preempted_by_newer_keystroke",
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "cache_hit": False,
+                    "cancelled": True,
+                }
+            # Preserve raw double-space streams for Mode-2 denoiser; normalize j/q/x/y+v for normal input
+            v12_in = raw_input if "  " in raw_input else norm_in
+            v12_res = self.v12_decoder.decode_unified(
+                v12_in,
+                context=context,
+                beam_size=bs,
+                use_incremental=True,
+                cancel_fn=cancel_fn,
+            )
+            if cancel_fn is not None and cancel_fn():
+                return {
+                    "pred": raw_input,
+                    "candidates": [raw_input],
+                    "route": "CANCELLED",
+                    "reason": "preempted_by_newer_keystroke",
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "cache_hit": False,
+                    "cancelled": True,
+                }
+            cands_out = list(v12_res.get("candidates") or [raw_input])
+            if jp_secondary:
+                ins = min(len(cands_out), 2)
+                for jc in reversed(jp_secondary[:3]):
+                    if jc and jc not in cands_out:
+                        cands_out.insert(ins, jc)
+            if raw_input not in cands_out:
+                cands_out.append(raw_input)
+            res = {
+                "pred": cands_out[0],
+                "candidates": cands_out[: max(6, bs)],
+                "route": str(v12_res.get("route", "V12_SINGLE_BRAIN")),
+                "reason": str(v12_res.get("reason", "v12_unified")),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "cache_hit": False,
+            }
+            if use_cache:
+                self._put_cache(cache_key, res)
+            return res
+
         # 1.8 Dual-Track v11/v12 CharLM Pure-ZH, Punctuated-ZH, Surgical-Fuzzy & Partial-Jianpin Route (ZERO .gram!)
         # Keep double-space noisy/typo streams on typo-tolerant v9.0-4L; route clean/punctuated/1-edit pinyin to CharLM!
-        norm_in = normalize_neural_input(raw_input)
         if self.charlm_decoder is not None and ("  " not in raw_input):
             clm_kind = _classify_charlm_route(norm_in, self.charlm_decoder)
             if clm_kind == "GLUED_MIX":

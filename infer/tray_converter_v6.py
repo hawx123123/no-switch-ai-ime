@@ -822,7 +822,7 @@ _RE_PURE_HANZI_SEG = re.compile(r"^[\u4e00-\u9fff]+$")
 
 
 def _segment_pinyin_syllables(py_str: str) -> List[str]:
-    """Segment a clean lowercase pinyin string (e.g. 'liuyun' or 'zhi yi') into Mandarin syllables
+    """Segment a clean lowercase pinyin string (e.g. 'zhiyin' or 'zhi yin') into Mandarin syllables
     using DP preferring the fewest (longest valid) syllables."""
     s = (py_str or "").strip().lower()
     if not s or not s.isascii():
@@ -2572,7 +2572,7 @@ class LiveOverlayIME:
                         merged = clean_1
 
                     elif len(syls_c) == 2 and route != "L0_EN_LOCK" and hasattr(self._rime_engine, "decode_pinyin_all"):
-                        # 2-syllable clean pure pinyin (e.g. `zuka`, `liuyun`, `liuyun`, `nihao`):
+                        # 2-syllable clean pure pinyin (e.g. `zuka`, `liuyun`, `nihao`):
                         # Filter neural beam to strictly phonetically valid 2-char words (zero `足看`/`3 之一` noise!),
                         # surface top exact 2-char words, then place first-syllable single chars (`租`, `知`) early
                         # so users can compose custom words in 1-2 page flips!
@@ -2600,7 +2600,7 @@ class LiveOverlayIME:
                             if rw not in seen_2:
                                 seen_2.add(rw)
                                 clean_2.append(rw)
-                        # 3) First-syllable single Hanzi right after top words (Pages 1-3: `租` on Page 1 for `zuka`, `知` on Page 3 for `liuyun`!)
+                        # 3) First-syllable single Hanzi right after top words (Pages 1-3: `租` on Page 1 for `zuka`!)
                         for fc in s1_chars[:70]:
                             if fc and len(fc) == 1 and fc not in seen_2:
                                 seen_2.add(fc)
@@ -2797,7 +2797,7 @@ class LiveOverlayIME:
                 idx_zero = 0
             chosen = self.all_choices[idx_zero]
 
-            # ---- Prefix-Commit Partial Word Composition (e.g. `liuyun` -> pick `知` -> keep `yi` -> pick `意` -> `流韵` + auto-learn!) ----
+            # ---- Prefix-Commit Partial Word Composition (e.g. `zuka` -> pick `租` -> keep `ka` -> pick `卡` -> `租卡` + auto-learn!) ----
             if (
                 was_preedit
                 and chosen
@@ -2946,14 +2946,18 @@ def _locate_onnx_dir() -> Path:
                 p = APP_DIR / p
             if p.exists():
                 return p
-    for d in ("onnx_v10_8L", "onnx_v9_full_4L", "onnx_v9_prod", "onnx_v8_prod", "onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod"):
+    for d in ("onnx_v12_unified", "onnx_v10_8L", "onnx_v9_full_4L", "onnx_v9_prod", "onnx_v8_prod", "onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod"):
         p = APP_DIR / d
         if any(
             (p / fn).exists()
-            for fn in ("v9_encoder_int8.onnx", "v9_encoder.onnx", "model_a_encoder_int8.onnx", "model_a_encoder.onnx")
+            for fn in (
+                "v12_unified_int8.onnx", "v12_unified_fp32.onnx",
+                "v9_encoder_int8.onnx", "v9_encoder.onnx",
+                "model_a_encoder_int8.onnx", "model_a_encoder.onnx",
+            )
         ):
             return p
-    raise FileNotFoundError(f"未在 {APP_DIR} 找到 onnx_v9_full_4L / onnx_v8_prod 模型目录！")
+    raise FileNotFoundError(f"未在 {APP_DIR} 找到 onnx_v12_unified / onnx_v9_full_4L 模型目录！")
 
 
 def _locate_rime_engine():
@@ -3023,7 +3027,11 @@ def main():
 
         out = {
             "status": "OK",
-            "mode": "GAME_CHAT_GATE_V9_0_QWEN4L" if eng.is_v9 else "GAME_CHAT_GATE_V8_1_SYNERGY",
+            "mode": (
+                "SINGLE_BRAIN_V12_UNIFIED"
+                if getattr(eng, "is_v12", False)
+                else ("GAME_CHAT_GATE_V9_0_QWEN4L" if eng.is_v9 else "GAME_CHAT_GATE_V8_1_SYNERGY")
+            ),
             "onnx_dir": str(onnx_dir),
             "app_dir": str(APP_DIR),
             "bupian_total_cands": len(r1["candidates"]),
