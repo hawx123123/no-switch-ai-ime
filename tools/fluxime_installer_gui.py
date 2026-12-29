@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""流韵输入法 · FluxIME v11.0 一键安装与静默自启配置器（无黑框、无 .bat、单实例互斥）"""
+"""流韵输入法 · FluxIME v12.1 三强融合一键安装与静默自启配置器（无黑框、无 .bat、单实例互斥）"""
 from __future__ import annotations
 
 import os
@@ -30,15 +30,16 @@ def _check_bridge_health() -> bool:
 
 
 def _kill_existing_fluxime():
-    try:
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "FluxIME.exe"],
-            creationflags=CREATE_NO_WINDOW,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        pass
+    for img in ("FluxIME.exe", "FluxIME_绿色体验版.exe"):
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", img],
+                creationflags=CREATE_NO_WINDOW,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
 
 
 def _set_autostart(enable: bool, cmd: str = ""):
@@ -58,8 +59,8 @@ def _set_autostart(enable: bool, cmd: str = ""):
 class InstallerApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("流韵输入法 · FluxIME v11.0 双轨旗舰版")
-        self.root.geometry("540x430")
+        self.root.title("流韵输入法 · FluxIME v12.1 三强融合旗舰版")
+        self.root.geometry("560x430")
         self.root.resizable(False, False)
         self.root.configure(bg="#1E2329")
         try:
@@ -70,11 +71,11 @@ class InstallerApp:
             pass
 
         tk.Label(
-            root, text="流韵输入法 · FluxIME v11.0", bg="#1E2329", fg="#F3F6FA", font=("Microsoft YaHei UI", 17, "bold")
+            root, text="流韵输入法 · FluxIME v12.1 三强融合", bg="#1E2329", fg="#F3F6FA", font=("Microsoft YaHei UI", 17, "bold")
         ).pack(pady=(22, 4))
         tk.Label(
             root,
-            text="双轨本地 AI 引擎（v11 66MB 纯中文字符级 LM + v9 117MB 中英混输）· 0 显存 · 离线无切换",
+            text="v11 66MB 纯中文 + Apache-2.0 UER-102M 语义重排 + v9.0 117MB 混输 · 0 显存 · 谷歌手感",
             bg="#1E2329",
             fg="#95A5B8",
             font=("Microsoft YaHei UI", 9),
@@ -168,7 +169,7 @@ class InstallerApp:
             self.root.after(0, self._refresh_status)
             self.root.after(0, lambda: messagebox.showinfo("配置完成", done_msg))
 
-        self.status_var.set("正在加载 v11 双轨模型并静默启动后台服务（约 2–4 秒）...")
+        self.status_var.set("正在加载 v12.1 三强融合模型并静默启动后台服务（约 2–4 秒）...")
         self.lbl_st.configure(fg="#6DD5FA")
         threading.Thread(target=_run, daemon=True).start()
 
@@ -183,7 +184,7 @@ class InstallerApp:
             self.root.after(
                 0,
                 lambda: self._launch_silent_backend_async(
-                    "流韵输入法 v11.0 已完成安装与开机静默自启配置！\n\n"
+                    "流韵输入法 v12.1 三强融合版已完成安装与开机静默自启配置！\n\n"
                     "现在按 Win + Space 切换到「流韵输入法」即可直接打字，\n"
                     "后台已以纯静默无托盘模式运行，以后开机自动就绪。"
                 ),
@@ -192,7 +193,7 @@ class InstallerApp:
         threading.Thread(target=_run, daemon=True).start()
 
     def restart_silent_backend(self):
-        self._launch_silent_backend_async("流韵 v11.0 静默 AI 后台服务已重启就绪（已启用开机自启，无重复图标）。")
+        self._launch_silent_backend_async("流韵 v12.1 三强融合静默 AI 后台服务已重启就绪（已启用开机自启，无重复图标）。")
 
     def launch_portable_tray(self):
         _kill_existing_fluxime()

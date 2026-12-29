@@ -177,9 +177,16 @@ class ImeBridgeServer:
         self._pipe_sa, self._pipe_sd = _build_open_pipe_sa(include_sacl=True)
         self._pipe_sa_dacl, self._pipe_sd_dacl = _build_open_pipe_sa(include_sacl=False)
         enc_l = int(getattr(engine, "cfg", {}).get("enc_layers", 4)) if getattr(engine, "is_v9", False) else 0
-        self.model_tag = (
-            "v10.0-Qwen8L" if enc_l >= 8 else ("v9.2-Qwen4L" if getattr(engine, "is_v9", False) else "v8.1-Synergy")
-        )
+        if getattr(engine, "is_v12", False):
+            self.model_tag = "v12.0-SingleBrain"
+        elif getattr(engine, "charlm_decoder", None) is not None and getattr(engine, "uer_reranker", None) is not None:
+            self.model_tag = "v12.1-TriEngine-v11+UER102M+v9"
+        elif getattr(engine, "charlm_decoder", None) is not None:
+            self.model_tag = "v11.0-DualTrack"
+        else:
+            self.model_tag = (
+                "v10.0-Qwen8L" if enc_l >= 8 else ("v9.2-Qwen4L" if getattr(engine, "is_v9", False) else "v8.1-Synergy")
+            )
 
     def predict_candidates(
         self,
@@ -241,7 +248,7 @@ class ImeBridgeServer:
                 pass
 
         # ---- Strict Google-Pinyin-Grade Basic IME Hygiene for 1-Syllable & 2-Syllable Clean Pure Pinyin ----
-        # Eliminates noisy neural beam hallucinations (`"你好`, `你好 A`, `罪/4 组` on `zu`, `足看` on `zuka`, `3 之一` on `liuyun`)
+        # Eliminates noisy neural beam hallucinations (`"你好`, `你好 A`, `罪/4 组` on `zu`, `足看` on `zuka`)
         # and guarantees 10 full pages (70 candidates) of exact-pinyin words + single characters in native TSF shells!
         rime_eng = getattr(self.engine, "rime_engine", None)
         if (
@@ -417,11 +424,20 @@ class ImeBridgeServer:
                     if b"\n" in raw:
                         break
                 if raw:
-                    req_txt = raw.decode("utf-8", errors="ignore").splitlines()[0]
-                    resp_txt = self._handle_tsv_line(req_txt)
-                    resp_b = resp_txt.encode("utf-8")
-                    _k32.WriteFile(h, resp_b, len(resp_b), ctypes.byref(n_written), None)
-                    _k32.FlushFileBuffers(h)
+                    lines = raw.decode("utf-8", errors="ignore").splitlines()
+                    if lines:
+                        req_txt = lines[0]
+                        resp_txt = self._handle_tsv_line(req_txt)
+                        resp_b = resp_txt.encode("utf-8")
+                        mv = memoryview(resp_b)
+                        sent = 0
+                        while sent < len(resp_b):
+                            chunk_b = bytes(mv[sent:])
+                            w_ok = _k32.WriteFile(h, chunk_b, len(chunk_b), ctypes.byref(n_written), None)
+                            if not w_ok or n_written.value == 0:
+                                break
+                            sent += int(n_written.value)
+                        _k32.FlushFileBuffers(h)
             except Exception:
                 pass
             finally:
@@ -464,18 +480,26 @@ class ImeBridgeServer:
                     self._send_json(404, {"ok": False})
 
             def do_POST(self):
-                ln = int(self.headers.get("Content-Length", "0") or "0")
-                body = self.rfile.read(min(ln, 65536)).decode("utf-8", errors="ignore")
+                try:
+                    ln = int(self.headers.get("Content-Length", "0") or "0")
+                except Exception:
+                    ln = 0
+                ln = max(0, min(ln, 65536))
+                body = self.rfile.read(ln).decode("utf-8", errors="ignore") if ln > 0 else ""
                 try:
                     data = json.loads(body) if body else {}
                 except Exception:
                     self._send_json(400, {"ok": False, "err": "bad_json"})
                     return
                 if self.path == "/predict":
+                    try:
+                        req_beam = max(0, min(int(data.get("beam", 0) or 0), 16))
+                    except Exception:
+                        req_beam = 0
                     route, cands, ms = srv_ref.predict_candidates(
                         str(data.get("input", "")),
                         context=str(data.get("context", "")),
-                        beam=int(data.get("beam", 0) or 0),
+                        beam=req_beam,
                         rime_draft=str(data.get("draft", "")),
                     )
                     self._send_json(200, {"ok": True, "route": route, "candidates": cands, "latency_ms": ms})
@@ -510,13 +534,27 @@ class ImeBridgeServer:
             except Exception:
                 pass
             self._http_srv = None
-        # Wake any blocked ConnectNamedPipe threads cleanly by probing once per worker
-        for _ in range(self.pipe_workers):
+        # Wake any blocked ConnectNamedPipe threads cleanly (retry on transient ERROR_PIPE_BUSY!)
+        for _ in range(self.pipe_workers * 2):
             try:
                 with open(self.pipe_name, "r+b", buffering=0):
                     pass
+            except OSError as exc:
+                if getattr(exc, "winerror", 0) == 231:  # ERROR_PIPE_BUSY
+                    time.sleep(0.01)
+                    continue
+                break
             except Exception:
                 break
+        # Free Win32 Security Descriptors allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW
+        for attr in ("_pipe_sd", "_pipe_sd_dacl"):
+            sd = getattr(self, attr, None)
+            if sd and getattr(sd, "value", None):
+                try:
+                    _k32.LocalFree(sd)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
 
 def _self_test():

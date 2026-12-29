@@ -138,10 +138,15 @@ class V11CharLMPinyinDecoder:
         self.py_to_ids: Dict[str, np.ndarray] = {
             k: np.array(v, dtype=np.int64) for k, v in vobj["py_to_ids"].items() if v
         }
+        # Alias ü->u spellings (`lue`->`lve`, `nue`->`nve`) so `gonglue`/`nuedai` NEVER emit `<UNK>`!
+        for _uk, _vk in (("lue", "lve"), ("nue", "nve")):
+            if _uk not in self.py_to_ids and _vk in self.py_to_ids:
+                self.py_to_ids[_uk] = self.py_to_ids[_vk]
         self.init_to_ids: Dict[str, np.ndarray] = {
             k: np.array(v, dtype=np.int64) for k, v in vobj.get("init_to_ids", {}).items() if v
         }
-        self.valid_pinyin = (set(self.py_to_ids.keys()) | set(_DEFAULT_VALID_PINYIN)) - {"m", "n", "ng", "r", "hm", "hng"}
+        # Strictly restrict valid_pinyin to syllables present in py_to_ids (zero `<UNK>` edges!)
+        self.valid_pinyin = set(self.py_to_ids.keys()) - {"m", "n", "ng", "r", "hm", "hng"}
         # All valid prefixes of Mandarin syllables (for Prefix-Stable Live DAG mid-syllable typing!)
         self.valid_prefixes = {syl[:k] for syl in self.valid_pinyin for k in range(1, len(syl))}
         # Static O(1) localized 1-edit fuzzy repair table (<200 KB RAM)
@@ -172,12 +177,18 @@ class V11CharLMPinyinDecoder:
         so = ort.SessionOptions()
         so.intra_op_num_threads = num_threads
         so.inter_op_num_threads = 1
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # Use ORT_ENABLE_BASIC + disable CPU arena so FP16-packed weights stay FP16 in RAM (-65 MB RSS, 0 ms slowdown!)
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
 
         model_p = self.onnx_dir / "v11_charlm_int8.onnx"
         if not model_p.exists():
             model_p = self.onnx_dir / "v11_charlm_fp32.onnx"
-        self.sess = ort.InferenceSession(model_p.read_bytes(), sess_options=so, providers=["CPUExecutionProvider"])
+        try:
+            self.sess = ort.InferenceSession(str(model_p), sess_options=so, providers=["CPUExecutionProvider"])
+        except Exception:
+            self.sess = ort.InferenceSession(model_p.read_bytes(), sess_options=so, providers=["CPUExecutionProvider"])
 
     def set_lexicon(self, lexicon) -> None:
         self.lexicon = lexicon
@@ -624,11 +635,17 @@ class V11CharLMPinyinDecoder:
                         return np.unique(np.concatenate(parts_a))[:per_syl_cap]
             return arr[:per_syl_cap]
 
-        ctx_tail = self._normalize_ctx_tail(context, max_ctx_chars=self.fixed_max_ctx)
-        last_lg, pk1, pv1 = self._prefill_context(ctx_tail, max_ctx_chars=self.fixed_max_ctx)
+        if cancel_fn is not None and cancel_fn():
+            return ([], (time.perf_counter() - t0) * 1000.0)
+
+        # Dynamically cap context so `past_len + decoded_chars` NEVER overflows `max_seq_len=256` RoPE!
+        est_max_chars = min(total_len, max(12, total_len // 2 + 12))
+        avail_ctx = min(self.fixed_max_ctx, max(16, self.max_seq_len - est_max_chars - 4))
+        ctx_tail = self._normalize_ctx_tail(context, max_ctx_chars=avail_ctx)
+        last_lg, pk1, pv1 = self._prefill_context(ctx_tail, max_ctx_chars=avail_ctx)
         lp0 = _log_softmax(last_lg)
 
-        lex_ver = hash((tuple(self.lexicon.loaded_files), self.lexicon.total_entries)) if (use_lexicon and self.lexicon is not None) else 0
+        lex_ver = getattr(self.lexicon, "version", 0) if (use_lexicon and self.lexicon is not None) else 0
         inc_key = (ctx_tail, beam_size, per_syl_cap, bool(allow_fuzzy), lex_ver)
 
         # Compute exact divergence point for 100%-mathematically-equivalent incremental KV-cache reuse!
@@ -655,6 +672,8 @@ class V11CharLMPinyinDecoder:
             beam0 = max(beam_size * 3, 20)
             p0_pushes: List[Tuple[int, Tuple[float, List[int], np.ndarray, np.ndarray]]] = []
             for nxt_pos, syl, is_full, bias, forced_ids in edges[0]:
+                if cancel_fn is not None and cancel_fn():
+                    return ([], (time.perf_counter() - t0) * 1000.0)
                 if forced_ids is not None:
                     items = self._run_forced_shortcut_batch(
                         forced_ids, bias, [0.0], [[]], lp0[None, :], pk1, pv1
@@ -727,8 +746,9 @@ class V11CharLMPinyinDecoder:
                         for bi, (sc0, seq0, _, _) in enumerate(grp):
                             row_v = lps[bi, vt]
                             t_idx = np.argpartition(-row_v, kt - 1)[:kt] if kt < len(vt) else np.arange(len(vt))
-                            pk_i = pk_nxt[:, bi : bi + 1, :, :, :]
-                            pv_i = pv_nxt[:, bi : bi + 1, :, :, :]
+                            # Copy individual beam slice so dead beams don't pin the full batched tensor in RAM!
+                            pk_i = pk_nxt[:, bi : bi + 1, :, :, :].copy() if use_incremental else pk_nxt[:, bi : bi + 1, :, :, :]
+                            pv_i = pv_nxt[:, bi : bi + 1, :, :, :].copy() if use_incremental else pv_nxt[:, bi : bi + 1, :, :, :]
                             for j in t_idx:
                                 it = (sc0 + float(row_v[j]) + bias, seq0 + [int(vt[j])], pk_i, pv_i)
                                 buckets[nxt_pos].append(it)
@@ -758,6 +778,8 @@ class V11CharLMPinyinDecoder:
                 break
 
         if eos_w > 0.0 and final_kept:
+            if cancel_fn is not None and cancel_fn():
+                return ([], (time.perf_counter() - t0) * 1000.0)
             by_plen_f: Dict[int, List[int]] = {}
             for idx_f, it in enumerate(final_kept):
                 by_plen_f.setdefault(int(it[2].shape[3]), []).append(idx_f)

@@ -184,8 +184,26 @@ def expand_v_and_shortcuts(
             wd = dt.weekday()
             return [f"星期{_WEEKDAYS_ZH[wd]}", f"周{_WEEKDAYS_ZH[wd]}", _WEEKDAYS_EN[wd]]
 
-    # 2. Strict `v` mode: MUST start with `v` followed IMMEDIATELY by a digit (`v1234`, `v128*64`)!
-    #    NEVER touches `v` alone (CAD VIEW!) or `v`+letter (`vscode`, `view`, `video`, `version`, `vpn`)!
+    # 2. Strict `v` mode:
+    #    - `vrq` / `vsj` / `vxq`: zero-collision date/time/weekday (NEVER hijacks `rq`/`sj`/`xq` jianpin!)
+    #    - `v` followed IMMEDIATELY by digit or `(`+digit (`v1234`, `v128*64`, `v(12+8)*5`): calc/RMB/date!
+    #    NEVER touches `v` alone (CAD VIEW!) or `v`+English (`vscode`, `view`, `video`, `version`, `vpn`)!
+    if enable_v_mode and len(s) >= 2 and s[0] == "v":
+        if s == "vrq":
+            return [
+                f"{dt.year}年{dt.month}月{dt.day}日",
+                f"{dt.year}-{dt.month:02d}-{dt.day:02d}",
+                f"{dt.year}/{dt.month:02d}/{dt.day:02d}",
+            ]
+        if s == "vsj":
+            return [
+                f"{dt.hour:02d}:{dt.minute:02d}",
+                f"{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}",
+                f"{dt.hour}点{dt.minute:02d}分",
+            ]
+        if s == "vxq":
+            wd = dt.weekday()
+            return [f"星期{_WEEKDAYS_ZH[wd]}", f"周{_WEEKDAYS_ZH[wd]}", _WEEKDAYS_EN[wd]]
     if enable_v_mode and len(s) >= 2 and s[0] == "v" and (s[1].isdigit() or (s[1] == "(" and len(s) >= 3 and s[2].isdigit())):
         m_date = _RE_V_DATE.match(s)
         if m_date:

@@ -165,10 +165,17 @@ def run_with_span_shield(
     lexicon=None,
     use_cache: bool = False,
     cancel_fn=None,
+    rerank: bool = True,
 ) -> Dict[str, object]:
     """Decode `raw_input` while shielding newlines, Markdown prefixes/links, pre-existing CJK, and dynamic lexicon terms."""
     t0 = time.perf_counter()
     lex_pats = _build_lexicon_patterns(lexicon)
+
+    def _call_predict(txt: str, ctx_s: str):
+        try:
+            return eng.predict(txt, context=ctx_s, beam_size=beam_size, use_cache=use_cache, cancel_fn=cancel_fn, rerank=rerank)
+        except TypeError:
+            return eng.predict(txt, context=ctx_s, beam_size=beam_size, use_cache=use_cache, cancel_fn=cancel_fn)
 
     # Fast path: single-line, no leading structural prefix, no Markdown link tail, no CJK in input, no lexicon match
     needs_shield = (
@@ -179,7 +186,7 @@ def run_with_span_shield(
         or any(p.search(raw_input) for p, _ in lex_pats)
     )
     if not needs_shield:
-        res = eng.predict(raw_input, context=context, beam_size=beam_size, use_cache=use_cache, cancel_fn=cancel_fn)
+        res = _call_predict(raw_input, context)
         if res.get("cancelled"):
             return res
         cands = [restore_cli_flag_spacing(clean_cjk_stray_spaces(c), raw_input) for c in res["candidates"]]
@@ -191,8 +198,8 @@ def run_with_span_shield(
     lines = raw_input.split("\n")
     cur_ctx = context or ""
     out_lines: List[str] = []
-    # Also track alternative top-5 candidates from the main decoded segment if single-line
     all_routes = set()
+    single_line_alts: List[str] = []
 
     for line in lines:
         if not line:
@@ -207,40 +214,56 @@ def run_with_span_shield(
 
         segs = _split_around_verbatim_spans(body, lex_pats)
         line_out = prefix
-        for seg_txt, is_lit in segs:
+        dec_segs = [(i, s) for i, (s, is_l) in enumerate(segs) if not is_l and s.strip()]
+        for seg_i, (seg_txt, is_lit) in enumerate(segs):
             if is_lit:
                 line_out = _smart_join(line_out, seg_txt)
-                cur_ctx = (cur_ctx + seg_txt)[-40:]
+                cur_ctx = (cur_ctx + seg_txt)[-188:]
             else:
                 st = seg_txt.strip()
                 if not st:
                     continue
-                r = eng.predict(st, context=cur_ctx, beam_size=beam_size, use_cache=use_cache, cancel_fn=cancel_fn)
+                r = _call_predict(st, cur_ctx)
                 if r.get("cancelled"):
                     return r
                 all_routes.add(r.get("route", "L2"))
                 dec = restore_cli_flag_spacing(clean_cjk_stray_spaces(normalize_mixed_proper_nouns(r["pred"], st)), st)
-                # Preserve leading/trailing markdown bracket `[` if seg started with `[` and model converted it to `【`
                 if st.startswith("[") and dec.startswith("【"):
                     dec = "[" + dec[1:]
+                # Preserve alternative candidates on single-line single-decoded-segment shielded inputs (e.g. `// TODO: ...`)
+                if len(lines) == 1 and len(dec_segs) == 1:
+                    suffix_lit = "".join(s for s, _ in segs[seg_i + 1 :])
+                    for alt_c in r.get("candidates", [])[1:6]:
+                        alt_d = restore_cli_flag_spacing(clean_cjk_stray_spaces(normalize_mixed_proper_nouns(alt_c, st)), st)
+                        if st.startswith("[") and alt_d.startswith("【"):
+                            alt_d = "[" + alt_d[1:]
+                        full_alt = restore_cli_flag_spacing(_smart_join(_smart_join(line_out, alt_d), suffix_lit), raw_input)
+                        if full_alt and full_alt not in single_line_alts:
+                            single_line_alts.append(full_alt)
                 line_out = _smart_join(line_out, dec)
-                cur_ctx = (cur_ctx + dec)[-40:]
+                cur_ctx = (cur_ctx + dec)[-188:]
 
         out_lines.append(line_out)
-        cur_ctx = (cur_ctx + "\n")[-40:]
+        cur_ctx = (cur_ctx + "\n")[-188:]
 
     final_pred = "\n".join(out_lines)
     final_pred = restore_cli_flag_spacing(final_pred, raw_input)
     route = "L0_EN_LOCK" if (all_routes == {"L0_EN_LOCK"}) else "L2_SHIELDED"
+    cands_out = [final_pred]
+    for a in single_line_alts:
+        if a not in cands_out:
+            cands_out.append(a)
+    if raw_input not in cands_out:
+        cands_out.append(raw_input)
     return {
         "pred": final_pred,
-        "candidates": [final_pred, raw_input] if final_pred != raw_input else [final_pred],
+        "candidates": cands_out,
         "route": route,
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
 
-def run_edge_protocol_with_span_shield(eng, case: Dict, beam_size: int = 5) -> Dict:
+def run_unimetype_with_span_shield(eng, case: Dict, beam_size: int = 5) -> Dict:
     inp = case["input"]
     ctx = case.get("context", "") or ""
     op = case.get("operation", "convert")

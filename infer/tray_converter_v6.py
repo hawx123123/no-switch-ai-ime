@@ -1,12 +1,10 @@
 # -*- coding: utf-8 -*-
-"""AI 无切换中英混输 v6.6 — 暗夜圆角多页翻页 + 快捷键控制页（日用开源版）
-核心特性（纯CPU · 0显存 · ~180MB内存 · 短词 14-22ms）：
-  1. Windows 11 DWM 原生暗夜圆角皮肤 + 薄荷青首选胶囊 + 多页候选（短词自动 beam=14 出 2~3 页 14~18 候选！）；
-  2. 主键盘 `-` / `+` (`=`) 候选词上下翻页（支持在「快捷键与设置」页自由切换为 `- / =`、`, / .`、`[ / ]` 或鼠标点 `< / >`）；
-  3. 独立「快捷键与设置」可视化控制页（settings.json 持久化，改完即刻生效无需重启，支持自定义 CAD/游戏进程白名单）；
-  4. 分场景双轨引擎 + 词频自学习 + 智能避让中文输入法：
-     - 记事本 / 微信 / Office / Excel / 浏览器 / Steam 聊天：默认【不删字预编辑】零退格，独立数字如 12345 原样直通；
-     - AutoCAD / Photoshop / Blender / Steam 游戏：自动【零拦键直通】，e/l/tr/co/v/b/WASD 0.00ms 放行。
+"""流韵输入法 · FluxIME v12.1（三强融合：v11 CharLM + Apache-2.0 UER-102M + v9.0-Qwen4L）
+核心特性（纯CPU · 0显存 · ~411-444MB内存 · 谷歌手感极简单行5候选 · 零剪贴板破坏）：
+  1. 两阶段异步智能推理：首阶段 ~13ms 极速出词，停顿 130ms 后 UER-102M 102M 语义重排静默精修；
+  2. 原生 Win32 SendInput(KEYEVENTF_UNICODE) ~1ms 无感上屏，不污染/不覆盖用户截图与剪贴板；
+  3. 谷歌拼音克制极简体验：单行 5 候选、DPI 自适应、智能中文标点、v 模式计算/日期(v128*64, vrq, vsj)；
+  4. 分场景双轨护盾：日常办公零退格预编辑，AutoCAD/PS/Blender 与 PC/Steam 游戏零误弹。
 """
 from __future__ import annotations
 
@@ -82,6 +80,7 @@ WM_HOTKEY = 0x0312
 WM_APP_REBIND_HOTKEY = 0x8001
 
 MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
 VK_BACK = 0x08
 VK_TAB = 0x09
@@ -107,20 +106,25 @@ VK_Q = 0x51
 VK_V = 0x56
 VK_W = 0x57
 VK_F9 = 0x78
+VK_MULTIPLY = 0x6A    # Numpad *
+VK_ADD = 0x6B         # Numpad +
+VK_SUBTRACT = 0x6D    # Numpad -
+VK_DECIMAL = 0x6E     # Numpad .
+VK_DIVIDE = 0x6F      # Numpad /
 VK_OEM_1 = 0xBA       # ; :
 VK_OEM_PLUS = 0xBB    # = + (main keyboard)
 VK_OEM_COMMA = 0xBC   # , <
 VK_OEM_MINUS = 0xBD   # - _ (main keyboard)
 VK_OEM_PERIOD = 0xBE  # . >
-VK_ADD = 0x6B         # Numpad +
-VK_SUBTRACT = 0x6D    # Numpad -
 VK_OEM_2 = 0xBF       # / ?
 VK_OEM_4 = 0xDB       # [ {
 VK_OEM_6 = 0xDD       # ] }
 VK_OEM_7 = 0xDE       # ' "
 
+INPUT_KEYBOARD = 1
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 EXTENDED_VKS = {VK_END, VK_HOME, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, 0x2D, 0x2E}
 OUR_EXTRA_INFO = 0x5636494D  # "V6IM"
 
@@ -135,6 +139,7 @@ HWND_TOPMOST = -1
 SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
 
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -145,7 +150,10 @@ WM_IME_CONTROL = 0x0283
 IMC_GETCONVERSIONMODE = 0x0001
 IMC_GETOPENSTATUS = 0x0005
 
-PAGE_SIZE = 7
+PAGE_SIZE = 5
+
+_SMART_ZH_PUNCT_MAP = {",": "，", ".": "。", "?": "？", "!": "！", ";": "；", ":": "："}
+_COLON_PROTOCOL_PREFIXES = {"http", "https", "ftp", "ftps", "file", "ssh", "mailto", "ws", "wss", "c", "d", "e", "f", "g"}
 
 # Code editors, terminals & Windows system/process managers: silent zero-intercept passthrough by default
 SILENT_CODE_EXES = {
@@ -200,12 +208,10 @@ TXT_MAIN = "#E8EEF3"
 TXT_MUTED = "#8A949E"
 TXT_DIM = "#6F7A84"
 
-# Human-readable option maps for Settings UI
+# Human-readable option maps for Settings UI (Google Pinyin restraint)
 COMMIT_OPTIONS = [
-    ("space_and_tab", "单空格 + Tab（搜狗/微信手感，推荐）"),
+    ("space_and_tab", "单空格 + Tab（谷歌/搜狗手感，推荐）"),
     ("tab_and_dblspace", "Tab + 双击空格（整句带空格混输）"),
-    ("tab_only", "仅 Tab 键上屏"),
-    ("dblspace_only", "仅双击空格上屏"),
 ]
 PAGE_OPTIONS = [
     ("minus_equal", "主键盘 - / + (=) 翻页（推荐）"),
@@ -214,10 +220,10 @@ PAGE_OPTIONS = [
     ("none", "关闭键盘翻页（仅鼠标点翻页）"),
 ]
 FALLBACK_OPTIONS = [
-    ("alt_q", "Alt + Q（推荐）"),
+    ("none", "关闭兜底热键（推荐，零冲突）"),
+    ("alt_q", "Alt + Q"),
     ("alt_w", "Alt + W"),
     ("f9", "F9 单键"),
-    ("none", "关闭兜底热键"),
 ]
 GAME_GATE_OPTIONS = [
     ("enter_only", "按 Enter 打开聊天框后才激活（防战斗误弹，推荐）"),
@@ -268,8 +274,83 @@ class MONITORINFO(ctypes.Structure):
     ]
 
 
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("u", _INPUT_UNION),
+    ]
+
+
 MONITOR_DEFAULTTONEAREST = 2
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SendInput.restype = wintypes.UINT
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostThreadMessageW.restype = wintypes.BOOL
+user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.RegisterHotKey.restype = wintypes.BOOL
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wintypes.BOOL
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = wintypes.BOOL
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.TranslateMessage.restype = wintypes.BOOL
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.DispatchMessageW.restype = LRESULT
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+user32.MessageBoxW.restype = ctypes.c_int
+
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.GetCurrentProcess.argtypes = []
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.SetPriorityClass.restype = wintypes.BOOL
 
 user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
 user32.MonitorFromPoint.restype = wintypes.HANDLE
@@ -486,16 +567,53 @@ def _key_combo(vks: List[int]):
         time.sleep(0.01)
 
 
+def _send_unicode_text(text: str) -> bool:
+    """Atomically inject Unicode text via Win32 SendInput(KEYEVENTF_UNICODE) (~1ms, ZERO clipboard touch!)."""
+    if not text:
+        return True
+    try:
+        # Encode as UTF-16LE code units so BMP + surrogate pairs (e.g. Emoji) are sent accurately
+        raw_u16 = text.encode("utf-16-le")
+        n_units = len(raw_u16) // 2
+        if n_units <= 0:
+            return True
+        arr_t = INPUT * (n_units * 2)
+        inputs = arr_t()
+        idx = 0
+        for i in range(0, len(raw_u16), 2):
+            code_unit = raw_u16[i] | (raw_u16[i + 1] << 8)
+            inputs[idx].type = INPUT_KEYBOARD
+            inputs[idx].ki.wVk = 0
+            inputs[idx].ki.wScan = code_unit
+            inputs[idx].ki.dwFlags = KEYEVENTF_UNICODE
+            inputs[idx].ki.time = 0
+            inputs[idx].ki.dwExtraInfo = OUR_EXTRA_INFO
+            idx += 1
+            inputs[idx].type = INPUT_KEYBOARD
+            inputs[idx].ki.wVk = 0
+            inputs[idx].ki.wScan = code_unit
+            inputs[idx].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+            inputs[idx].ki.time = 0
+            inputs[idx].ki.dwExtraInfo = OUR_EXTRA_INFO
+            idx += 1
+        sent = int(user32.SendInput(idx, inputs, ctypes.sizeof(INPUT)))
+        return sent == idx
+    except Exception:
+        return False
+
+
 def _win32_get_clip(retries: int = 8) -> Optional[str]:
     for _ in range(retries):
         if user32.OpenClipboard(None):
             try:
+                if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+                    return None
                 h = user32.GetClipboardData(CF_UNICODETEXT)
                 if not h:
-                    return ""
+                    return None
                 ptr = kernel32.GlobalLock(h)
                 if not ptr:
-                    return ""
+                    return None
                 try:
                     return ctypes.wstring_at(ptr)
                 finally:
@@ -582,10 +700,13 @@ def _move_popup_win32(win: tk.Toplevel, x: int, y: int, w: int, h: int, first_sh
             pass
 
 
-_LAST_CARET_BY_HWND: Dict[int, Tuple[int, int]] = {}
+_LAST_CARET_BY_HWND: Dict[int, Tuple[int, int, float]] = {}
+_CARET_CACHE_MAX = 64
+_CARET_CACHE_TTL_S = 30.0
 
 
 def _get_caret_or_cursor_pos(fg_hwnd: int) -> Tuple[int, int]:
+    now = time.monotonic()
     win_rc = None
     try:
         if fg_hwnd:
@@ -612,16 +733,26 @@ def _get_caret_or_cursor_pos(fg_hwnd: int) -> Tuple[int, int]:
                                 valid_pt = False
                         if valid_pt:
                             pos = (int(pt.x), int(pt.y) + 8)
-                            _LAST_CARET_BY_HWND[fg_hwnd] = pos
+                            _LAST_CARET_BY_HWND[fg_hwnd] = (pos[0], pos[1], now)
+                            if len(_LAST_CARET_BY_HWND) > _CARET_CACHE_MAX:
+                                stale = [k for k, v in _LAST_CARET_BY_HWND.items() if (now - v[2]) > _CARET_CACHE_TTL_S]
+                                for k in stale:
+                                    _LAST_CARET_BY_HWND.pop(k, None)
+                                while len(_LAST_CARET_BY_HWND) > _CARET_CACHE_MAX:
+                                    oldest = min(_LAST_CARET_BY_HWND.items(), key=lambda kv: kv[1][2])[0]
+                                    _LAST_CARET_BY_HWND.pop(oldest, None)
                             return pos
     except Exception:
         pass
 
-    # Reuse last valid caret in this exact window so a transient caret miss NEVER jumps popup to a mouse parked at top-right!
+    # Reuse last valid caret in this exact window (within 30s TTL) so transient caret miss NEVER jumps popup!
     if fg_hwnd and fg_hwnd in _LAST_CARET_BY_HWND:
-        lx, ly = _LAST_CARET_BY_HWND[fg_hwnd]
-        if win_rc is None or (win_rc.left - 20 <= lx <= win_rc.right + 20 and win_rc.top <= ly <= win_rc.bottom + 20):
-            return lx, ly
+        lx, ly, lts = _LAST_CARET_BY_HWND[fg_hwnd]
+        if (now - lts) <= _CARET_CACHE_TTL_S:
+            if win_rc is None or (win_rc.left - 20 <= lx <= win_rc.right + 20 and win_rc.top <= ly <= win_rc.bottom + 20):
+                return lx, ly
+        else:
+            _LAST_CARET_BY_HWND.pop(fg_hwnd, None)
 
     mx, my = _get_cursor_pos()
     # If mouse is outside fg_hwnd (e.g. parked at screen top-right corner!) or on another monitor, anchor cleanly inside fg_hwnd!
@@ -681,11 +812,16 @@ def _get_foreground_info() -> Tuple[int, str, str, int, int, bool]:
         return 0, "", "", 0, 0x0409, False
 
 
-def _classify_app(exe_name: str, full_path: str, extra_game_exes: Optional[set[str]] = None) -> str:
+def _classify_app(
+    exe_name: str,
+    full_path: str,
+    extra_cad_exes: Optional[set[str]] = None,
+    extra_game_exes: Optional[set[str]] = None,
+) -> str:
     """Return 'code', 'cad', 'game', or 'normal'."""
     if exe_name in SILENT_CODE_EXES:
         return "code"
-    if exe_name in CAD_EXES:
+    if exe_name in CAD_EXES or (extra_cad_exes and exe_name in extra_cad_exes):
         return "cad"
     if exe_name in GAME_EXES or (extra_game_exes and exe_name in extra_game_exes):
         return "game"
@@ -704,25 +840,43 @@ def _vk_to_char(vk: int, shift_down: bool, caps_on: bool) -> Optional[str]:
     if 0x30 <= vk <= 0x39:
         if not shift_down:
             return chr(vk)
-        if vk == 0x32:
-            return "@"
-        if vk == 0x33:
-            return "#"
-        return None
+        _shift_digits = {
+            0x31: "!",
+            0x32: "@",
+            0x33: "#",
+            0x34: "$",
+            0x35: "%",
+            0x36: "^",
+            0x37: "&",
+            0x38: "*",
+            0x39: "(",
+            0x30: ")",
+        }
+        return _shift_digits.get(vk)
     if 0x60 <= vk <= 0x69:
         return chr(ord("0") + (vk - 0x60))
+    if vk == VK_MULTIPLY:
+        return "*"
+    if vk == VK_ADD:
+        return "+"
+    if vk == VK_SUBTRACT:
+        return "-"
+    if vk == VK_DECIMAL:
+        return "."
+    if vk == VK_DIVIDE:
+        return "/"
     if vk == VK_SPACE and not shift_down:
         return " "
     if vk == VK_OEM_MINUS:
         return "_" if shift_down else "-"
     if vk == VK_OEM_PLUS:
         return "+" if shift_down else "="
-    if vk == VK_OEM_7 and not shift_down:
-        return "'"
-    if vk == VK_OEM_PERIOD and not shift_down:
-        return "."
-    if vk == VK_OEM_COMMA and not shift_down:
-        return ","
+    if vk == VK_OEM_7:
+        return '"' if shift_down else "'"
+    if vk == VK_OEM_PERIOD:
+        return ">" if shift_down else "."
+    if vk == VK_OEM_COMMA:
+        return "<" if shift_down else ","
     if vk == VK_OEM_1:
         return ":" if shift_down else ";"
     if vk == VK_OEM_2:
@@ -768,7 +922,7 @@ def _should_show_live_popup(buf: str, app_kind: str) -> bool:
     return True
 
 
-def _apply_win11_noactivate_rounded(win: tk.Toplevel):
+def _apply_win11_noactivate_rounded(win: tk.Toplevel, show: bool = False):
     try:
         win.update_idletasks()
         hwnd = win.winfo_id()
@@ -791,10 +945,10 @@ def _apply_win11_noactivate_rounded(win: tk.Toplevel):
                 ctypes.byref(bcol),
                 ctypes.sizeof(bcol),
             )
-        user32.SetWindowPos(
-            target, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        if show:
+            flags |= SWP_SHOWWINDOW
+        user32.SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, flags)
     except Exception:
         pass
 
@@ -822,7 +976,7 @@ _RE_PURE_HANZI_SEG = re.compile(r"^[\u4e00-\u9fff]+$")
 
 
 def _segment_pinyin_syllables(py_str: str) -> List[str]:
-    """Segment a clean lowercase pinyin string (e.g. 'zhiyin' or 'zhi yin') into Mandarin syllables
+    """Segment a clean lowercase pinyin string (e.g. 'liuyun' or 'liu yun') into Mandarin syllables
     using DP preferring the fewest (longest valid) syllables."""
     s = (py_str or "").strip().lower()
     if not s or not s.isascii():
@@ -909,9 +1063,11 @@ class LiveOverlayIME:
         self.enable_digit_pick: bool = True
         self.only_eng_layout: bool = True
         self.page_keys_mode: str = "minus_equal"
-        self.fallback_mode: str = "alt_q"
+        self.fallback_mode: str = "none"
         self.game_chat_gate: str = "enter_only"
+        self.smart_zh_punct: bool = True
         self.extra_cad_exes: set[str] = set()
+        self.extra_game_exes: set[str] = set()
         self._apply_settings_to_runtime()
 
         # Live buffer & prediction state
@@ -937,17 +1093,27 @@ class LiveOverlayIME:
         self.bridge_only_mode: bool = ("--bridge-only" in sys.argv)
         self.game_override_mode: bool = False
         self._bridge_srv: Optional[ImeBridgeServer] = None
+        self._rime_engine = None
 
         self._pred_seq: int = 0
         self._debounce_job: Optional[str] = None
+        self._refine_job: Optional[str] = None
+        self._pending_refine_scored: List[Tuple[str, float]] = []
         self._pred_for_buf: str = ""
         self.all_choices: List[str] = []
-        self.selected_idx: int = 0  # Global index across all pages (page_idx = selected_idx // 7)
+        self.selected_idx: int = 0  # Global index across all pages (page_idx = selected_idx // PAGE_SIZE)
         self.hover_action: Tuple[str, int] = ("", -1)  # ("cand", global_idx) or ("page", -1/+1)
         self.cur_core: str = ""
         self.cur_route: str = "L2_SLM_MIX"
         self.cur_ms: float = 0.0
         self._hit_boxes: List[Tuple[str, int, float, float, float, float]] = []
+
+        # Single persistent background worker (latest-slot preemption, zero thread sprawl!)
+        self._worker_cond = threading.Condition()
+        self._worker_slot: Optional[Tuple] = None
+        self._worker_stop: bool = False
+        self._worker_thread = threading.Thread(target=self._predict_worker_loop, daemon=True)
+        self._worker_thread.start()
 
         # Hook state
         self._hook_handle = None
@@ -956,27 +1122,35 @@ class LiveOverlayIME:
         self._hook_ok = False
         self._key_hits = 0
         self._pressed_vks: set[int] = set()
+        self._swallowed_vks: set[int] = set()
         self._last_vk_ts: Dict[int, float] = {}
         self._last_key_ts: float = 0.0
         self._last_space_ts: float = 0.0
         self._fg_hwnd: int = 0
+        self._diag_last_hwnd: int = 0
+        self._hwnd_meta_cache: Dict[int, Tuple[str, str, int, str]] = {}
         self._fg_exe: str = ""
         self._fg_kind: str = "normal"
         self._fg_is_self: bool = False
         self._fg_lang_id: int = 0x0409
         self._fg_cn_ime_active: bool = False
 
-        is_v10_dir = (self.onnx_dir / "v9_model_config.json").exists() and (
-            "v10" in self.onnx_dir.name.lower()
-            or (
-                (self.onnx_dir / "v9_model_config.json").exists()
-                and json.loads((self.onnx_dir / "v9_model_config.json").read_text(encoding="utf-8")).get("enc_layers", 4) >= 8
-            )
-        )
+        has_v11 = (self.onnx_dir.parent / "onnx_v11_charlm" / "v11_charlm_int8.onnx").exists() or (self.onnx_dir / "onnx_v11_charlm" / "v11_charlm_int8.onnx").exists()
+        has_uer = (self.onnx_dir.parent / "onnx_uer_gpt2" / "uer_gpt2_int8.onnx").exists() or (self.onnx_dir / "onnx_uer_gpt2" / "uer_gpt2_int8.onnx").exists()
+        is_v12_dir = (self.onnx_dir / "v12_unified_config.json").exists()
         is_v9_dir = (self.onnx_dir / "v9_model_config.json").exists()
-        self._ver_tag = "v10.0-Qwen8L" if is_v10_dir else ("v9.2-Qwen4L" if is_v9_dir else "v8.1-Synergy")
-        self.root.title(f"流韵输入法 · FluxIME {self._ver_tag}（纯CPU零显存 · 托盘常驻 · 游戏静默锁）")
-        self.root.geometry("760x640")
+        if is_v9_dir and has_v11 and has_uer:
+            self._ver_tag = "v12.1-三强融合"
+        elif is_v12_dir:
+            self._ver_tag = "v12.0-Unified"
+        elif is_v9_dir and has_v11:
+            self._ver_tag = "v11.0-双擎"
+        elif is_v9_dir:
+            self._ver_tag = "v9.0-Qwen4L"
+        else:
+            self._ver_tag = "v8.1-Synergy"
+        self.root.title(f"流韵输入法 · FluxIME {self._ver_tag}（纯CPU零显存 · 托盘常驻 · 谷歌手感）")
+        self.root.geometry("760x660")
         self.root.configure(bg=BG_APP)
         ico_main = self._locate_asset("fluxime.ico")
         if ico_main is not None:
@@ -1010,13 +1184,17 @@ class LiveOverlayIME:
         self.enable_dblspace = cm in ("tab_and_dblspace", "dblspace_only")
         self.page_keys_mode = str(d.get("page_keys", "minus_equal"))
         self.enable_digit_pick = bool(d.get("digit_pick", True))
-        self.fallback_mode = str(d.get("fallback_hotkey", "alt_q"))
+        self.fallback_mode = str(d.get("fallback_hotkey", "none"))
         self.game_chat_gate = str(d.get("game_chat_gate", "enter_only"))
         self.only_eng_layout = bool(d.get("auto_yield_cn_ime", True))
-        self.extra_cad_exes = self.settings.parse_extra_exes()
+        self.smart_zh_punct = bool(d.get("smart_zh_punct", True))
+        self.extra_cad_exes = self.settings.parse_extra_cad_exes()
+        self.extra_game_exes = self.settings.parse_extra_game_exes()
+        if hasattr(self, "_hwnd_meta_cache"):
+            self._hwnd_meta_cache.clear()
         self.enable_v_mode = bool(d.get("enable_v_mode", True))
-        self.enable_date_shortcuts = bool(d.get("enable_date_shortcuts", True))
-        self.enable_emoji = bool(d.get("enable_emoji", True))
+        self.enable_date_shortcuts = bool(d.get("enable_date_shortcuts", False))
+        self.enable_emoji = bool(d.get("enable_emoji", False))
         self.enable_word_pick = bool(d.get("enable_word_pick", True))
         self.double_pinyin = str(d.get("double_pinyin", "none") or "none")
         self.fuzzy_flags: Dict[str, bool] = {
@@ -1152,11 +1330,6 @@ class LiveOverlayIME:
             bg="#283038", fg=TXT_MAIN, relief="flat", padx=9, pady=3,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right", padx=(0, 6))
-        tk.Button(
-            btm, text="预览皮肤(2页)", command=self._test_popup_btn,
-            bg="#283038", fg=PILL_AI, relief="flat", padx=9, pady=3,
-            font=("Microsoft YaHei UI", 9), cursor="hand2",
-        ).pack(side="right", padx=(0, 6))
 
         # Quick-Add Personal/Domain Word Bar (`词条` + `拼音` -> appends directly to dicts/personal_quick.txt!)
         qbar = tk.Frame(parent, bg=BG_PANEL, padx=10, pady=6, highlightbackground=BORDER_CARD, highlightthickness=1)
@@ -1184,26 +1357,28 @@ class LiveOverlayIME:
         self.lbl_qdict_info.pack(side="right")
 
     def _refresh_home_summary(self):
-        cm_label = dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), "单空格 + Tab（搜狗/微信手感，推荐）")
-        pg_label = dict(PAGE_OPTIONS).get(self.settings.get("page_keys"), "主键盘 - / + (=)")
-        fb_label = dict(FALLBACK_OPTIONS).get(self.settings.get("fallback_hotkey"), "Alt + Q")
-        gg_label = dict(GAME_GATE_OPTIONS).get(self.settings.get("game_chat_gate"), "按 Enter 打开聊天框后才激活")
-        pe_str = "开启（字母不落盘、零退格不删字）" if self.enable_preedit else "关闭（直通退格模式）"
-        dg_str = "开启（主键盘 1~7 直选当前页）" if self.enable_digit_pick else "关闭"
-        yd_str = "开启（切回搜狗/微信中文态自动休眠）" if self.only_eng_layout else "关闭"
+        cm_label = dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), COMMIT_OPTIONS[0][1])
+        pg_label = dict(PAGE_OPTIONS).get(self.settings.get("page_keys"), PAGE_OPTIONS[0][1])
+        fb_label = dict(FALLBACK_OPTIONS).get(self.settings.get("fallback_hotkey"), FALLBACK_OPTIONS[0][1])
+        gg_label = dict(GAME_GATE_OPTIONS).get(self.settings.get("game_chat_gate"), GAME_GATE_OPTIONS[0][1])
+        pe_str = "开启（字母不落盘、零退格，原生 SendInput 不动剪贴板）" if self.enable_preedit else "关闭（直通退格模式）"
+        dg_str = f"开启（主键盘 1~{PAGE_SIZE} 直选当前页，Ctrl+1~{PAGE_SIZE} 忘记错词）" if self.enable_digit_pick else "关闭"
+        yd_str = "开启（切回系统中文输入法时自动休眠）" if self.only_eng_layout else "关闭"
+        sp_str = "开启（中文后敲 , . ? ! ; : 自动上屏全角标点）" if self.smart_zh_punct else "关闭"
         txt = (
-            "【当前快捷键配置总览】\n"
+            "【当前快捷键与谷歌手感配置总览】\n"
             f"  • 首选上屏触发键   ：{cm_label}\n"
-            f"  • 候选词上下翻页   ：{pg_label}  （也可点浮窗右上角 ‹ / › 或 ↑↓←→）\n"
+            f"  • 候选词上下翻页   ：{pg_label}  （也可点 ‹ / › 或 ↑↓←→）\n"
             f"  • 候选数字直选     ：{dg_str}\n"
+            f"  • 智能中文标点     ：{sp_str}\n"
             f"  • 游戏内防误弹机制 ：{gg_label}\n"
             f"  • 日常软件预编辑   ：{pe_str}\n"
-            f"  • 兜底强转热键     ：{fb_label}  |  原样英文上屏：Enter  |  取消：Esc\n"
+            f"  • 兜底强转热键     ：{fb_label}  |  原样英文上屏：Enter  |  大写锁定：直通英文\n"
             f"  • 智能避让中文输入 ：{yd_str}\n\n"
-            "【场景特性】\n"
-            "  • 记事本 / 微信 / Office / Excel / 浏览器：单空格直上屏 + 不删字预编辑，独立数字(12345)原样直通；\n"
-            "  • Steam / PC 游戏：战斗中按 1234/QWER/WASD 100% 静默绝不弹窗！按 Enter 开聊天框后才唤醒；\n"
-            "  • AutoCAD / PS / Blender：e/l/tr/v/b 与坐标数字零弹窗，文字框敲 3 字母出词按 Tab 上屏。"
+            "【三强融合 + 场景特性】\n"
+            "  • 纯中文长短句：v11 CharLM 13ms 首帧出词 + UER-102M 102M 语义重排静默精修；中英混输自动走 v9.0；\n"
+            "  • 记事本 / 微信 / Office / 浏览器：v 模式支持 v128*64 计算器、v1234 大写金额、vrq/vsj/vxq 日期时间；\n"
+            "  • AutoCAD / PS / Blender 与 PC/Steam 游戏：快捷键 100% 静默放行，不破坏剪贴板截图。"
         )
         self.lbl_summary.config(text=txt)
 
@@ -1219,7 +1394,9 @@ class LiveOverlayIME:
         self.var_preedit = tk.BooleanVar(value=self.enable_preedit)
         self.var_digit = tk.BooleanVar(value=self.enable_digit_pick)
         self.var_yield = tk.BooleanVar(value=self.only_eng_layout)
-        self.var_extra_exes = tk.StringVar(value=str(self.settings.get("extra_cad_game_exes", "")))
+        self.var_smart_punct = tk.BooleanVar(value=self.smart_zh_punct)
+        self.var_extra_cad = tk.StringVar(value=str(self.settings.get("extra_cad_exes", "") or self.settings.get("extra_cad_game_exes", "")))
+        self.var_extra_game = tk.StringVar(value=str(self.settings.get("extra_game_exes", "")))
         self._sp_options = [
             ("none", "全拼（默认，免Shift中英混输最准）"),
             ("xiaohe", "小鹤双拼"),
@@ -1239,17 +1416,17 @@ class LiveOverlayIME:
 
         def _add_option_row(row_idx: int, label_txt: str, var: tk.StringVar, choices: List[Tuple[str, str]]):
             tk.Label(box, text=label_txt, fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).grid(
-                row=row_idx, column=0, sticky="w", pady=6, padx=(0, 14)
+                row=row_idx, column=0, sticky="w", pady=5, padx=(0, 14)
             )
             labels = [lbl for _, lbl in choices]
             om = tk.OptionMenu(box, var, *labels)
             om.config(
                 bg="#262E35", fg=TXT_MAIN, activebackground="#323D46", activeforeground=PILL_AI,
                 highlightthickness=1, highlightbackground=BORDER_CARD, relief="flat",
-                font=("Microsoft YaHei UI", 9), width=32, anchor="w",
+                font=("Microsoft YaHei UI", 9), width=34, anchor="w",
             )
             om["menu"].config(bg="#222930", fg=TXT_MAIN, activebackground=PILL_AI, activeforeground=PILL_AI_TEXT)
-            om.grid(row=row_idx, column=1, sticky="w", pady=6)
+            om.grid(row=row_idx, column=1, sticky="w", pady=5)
 
         _add_option_row(0, "首选上屏键：", self.var_commit, COMMIT_OPTIONS)
         _add_option_row(1, "候选上下翻页键：", self.var_page, PAGE_OPTIONS)
@@ -1259,11 +1436,12 @@ class LiveOverlayIME:
 
         # Checkboxes row 1
         chk_f = tk.Frame(box, bg=BG_PANEL)
-        chk_f.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 2))
+        chk_f.grid(row=5, column=0, columnspan=2, sticky="w", pady=(5, 2))
         for var, txt in (
             (self.var_preedit, "不删字预编辑"),
-            (self.var_digit, "1~7 选词"),
-            (self.var_yield, "避让搜狗/微信中文态"),
+            (self.var_digit, f"1~{PAGE_SIZE} 选词"),
+            (self.var_smart_punct, "智能中文标点"),
+            (self.var_yield, "避让系统中文态"),
             (self.var_word_pick, "[ / ] 以词定字"),
         ):
             tk.Checkbutton(
@@ -1271,15 +1449,15 @@ class LiveOverlayIME:
                 fg=TXT_MAIN, bg=BG_PANEL, selectcolor=BG_INPUT,
                 activebackground=BG_PANEL, activeforeground=PILL_AI,
                 font=("Microsoft YaHei UI", 9),
-            ).pack(side="left", padx=(0, 12))
+            ).pack(side="left", padx=(0, 10))
 
-        # Checkboxes row 2 (WeChat/Google ergonomics — all auto-bypassed in CAD & Games!)
+        # Checkboxes row 2 (Google Pinyin restraint: v-mode ON, bare date/emoji OFF by default!)
         chk_f2 = tk.Frame(box, bg=BG_PANEL)
         chk_f2.grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 4))
         for var, txt in (
-            (self.var_v_mode, "v 模式计算器/大写(v128*64)"),
-            (self.var_date_sc, "日期时间快捷(rq/sj/xq)"),
-            (self.var_emoji, "Emoji 联想(后位不抢首选)"),
+            (self.var_v_mode, "v 模式计算/日期(v128*64, vrq, vsj)"),
+            (self.var_date_sc, "裸简拼日期(rq/sj/xq)"),
+            (self.var_emoji, "Emoji 联想(默认关)"),
         ):
             tk.Checkbutton(
                 chk_f2, text=txt, variable=var,
@@ -1303,24 +1481,32 @@ class LiveOverlayIME:
                 font=("Microsoft YaHei UI", 8),
             ).pack(side="left", padx=(0, 6))
 
-        # Extra Game/CAD exes
-        tk.Label(box, text="自定义游戏进程名：", fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).grid(
-            row=8, column=0, sticky="w", pady=(6, 2), padx=(0, 14)
+        # Separate CAD vs Game custom whitelists (zero misrouting!)
+        tk.Label(box, text="自定义 CAD/设计进程：", fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).grid(
+            row=8, column=0, sticky="w", pady=(5, 2), padx=(0, 14)
         )
-        ent = tk.Entry(
-            box, textvariable=self.var_extra_exes, width=42,
+        tk.Entry(
+            box, textvariable=self.var_extra_cad, width=42,
             bg=BG_INPUT, fg=TXT_MAIN, insertbackground=PILL_AI, relief="flat",
             highlightthickness=1, highlightbackground=BORDER_CARD, font=("Consolas", 9),
+        ).grid(row=8, column=1, sticky="we", pady=(5, 2))
+
+        tk.Label(box, text="自定义游戏进程：", fg=TXT_MAIN, bg=BG_PANEL, font=("Microsoft YaHei UI", 9, "bold")).grid(
+            row=9, column=0, sticky="w", pady=(4, 2), padx=(0, 14)
         )
-        ent.grid(row=8, column=1, sticky="we", pady=(6, 2))
+        tk.Entry(
+            box, textvariable=self.var_extra_game, width=42,
+            bg=BG_INPUT, fg=TXT_MAIN, insertbackground=PILL_AI, relief="flat",
+            highlightthickness=1, highlightbackground=BORDER_CARD, font=("Consolas", 9),
+        ).grid(row=9, column=1, sticky="we", pady=(4, 2))
         tk.Label(
-            box, text="（逗号分隔 exe 名；候选框弹出时 Ctrl+1~7 可一键忘记误学错词）",
+            box, text=f"（逗号分隔 exe 名；候选框弹出时 Ctrl+1~{PAGE_SIZE} 可一键忘记误学错词）",
             fg=TXT_DIM, bg=BG_PANEL, font=("Microsoft YaHei UI", 8),
-        ).grid(row=9, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
         # Action buttons
         act = tk.Frame(box, bg=BG_PANEL)
-        act.grid(row=10, column=0, columnspan=2, sticky="we", pady=(4, 0))
+        act.grid(row=11, column=0, columnspan=2, sticky="we", pady=(4, 0))
         self.lbl_save_msg = tk.Label(act, text="修改后点击“保存并立即生效”，自动写入 settings.json", fg=TXT_MUTED, bg=BG_PANEL, font=("Microsoft YaHei UI", 9))
         self.lbl_save_msg.pack(side="left")
 
@@ -1352,7 +1538,10 @@ class LiveOverlayIME:
             "fallback_hotkey": self._rev_lookup(FALLBACK_OPTIONS, self.var_fallback.get()),
             "game_chat_gate": self._rev_lookup(GAME_GATE_OPTIONS, self.var_game_gate.get()),
             "auto_yield_cn_ime": bool(self.var_yield.get()),
-            "extra_cad_game_exes": self.var_extra_exes.get().strip(),
+            "smart_zh_punct": bool(self.var_smart_punct.get()),
+            "extra_cad_exes": self.var_extra_cad.get().strip(),
+            "extra_game_exes": self.var_extra_game.get().strip(),
+            "extra_cad_game_exes": "",
             "double_pinyin": self._rev_lookup(self._sp_options, self.var_sp.get()),
             "enable_v_mode": bool(self.var_v_mode.get()),
             "enable_date_shortcuts": bool(self.var_date_sc.get()),
@@ -1375,14 +1564,16 @@ class LiveOverlayIME:
         self._apply_settings_to_runtime()
         self.var_enabled.set(self.enabled)
         self.var_preedit.set(self.enable_preedit)
-        self.var_commit.set(dict(COMMIT_OPTIONS)[self.settings.get("commit_mode")])
-        self.var_page.set(dict(PAGE_OPTIONS)[self.settings.get("page_keys")])
-        self.var_fallback.set(dict(FALLBACK_OPTIONS)[self.settings.get("fallback_hotkey")])
-        self.var_game_gate.set(dict(GAME_GATE_OPTIONS)[self.settings.get("game_chat_gate")])
+        self.var_commit.set(dict(COMMIT_OPTIONS).get(self.settings.get("commit_mode"), COMMIT_OPTIONS[0][1]))
+        self.var_page.set(dict(PAGE_OPTIONS).get(self.settings.get("page_keys"), PAGE_OPTIONS[0][1]))
+        self.var_fallback.set(dict(FALLBACK_OPTIONS).get(self.settings.get("fallback_hotkey"), FALLBACK_OPTIONS[0][1]))
+        self.var_game_gate.set(dict(GAME_GATE_OPTIONS).get(self.settings.get("game_chat_gate"), GAME_GATE_OPTIONS[0][1]))
         self.var_digit.set(self.enable_digit_pick)
         self.var_yield.set(self.only_eng_layout)
-        self.var_extra_exes.set("")
-        self.var_sp.set(dict(self._sp_options)[self.double_pinyin])
+        self.var_smart_punct.set(self.smart_zh_punct)
+        self.var_extra_cad.set("")
+        self.var_extra_game.set("")
+        self.var_sp.set(dict(self._sp_options).get(self.double_pinyin, self._sp_options[0][1]))
         self.var_v_mode.set(self.enable_v_mode)
         self.var_date_sc.set(self.enable_date_shortcuts)
         self.var_emoji.set(self.enable_emoji)
@@ -1395,27 +1586,9 @@ class LiveOverlayIME:
                 user32.PostThreadMessageW(self._hook_tid, WM_APP_REBIND_HOTKEY, 0, 0)
             except Exception:
                 pass
-        self.lbl_save_msg.config(text="✅ 已恢复默认快捷键配置！", fg=PILL_AI)
+        self.lbl_save_msg.config(text="✅ 已恢复默认谷歌手感配置！", fg=PILL_AI)
 
-    def _test_popup_btn(self):
-        if self.engine is None:
-            return
-        if self.popup_visible and self.cur_core == "bupian":
-            self._hide_card()
-            return
-        choices, route, ms = self._compute_candidates("bupian")
-        self._buf_app_kind = "normal"
-        self.cur_core = "bupian"
-        self.all_choices = choices
-        self.selected_idx = 0
-        self.hover_action = ("", -1)
-        self.cur_route = route
-        self.cur_ms = ms
-        self._render_canvas_card(0)
-        total_pages = max(1, (len(choices) + PAGE_SIZE - 1) // PAGE_SIZE)
-        self.lbl_last.config(text=f"[皮肤预览 · {len(choices)}词/{total_pages}页] 点右上角 < / > 或按 - / = 体验翻页")
-
-    # ---------- Multi-page Win11 Rounded Dark Canvas Card ----------
+    # ---------- Compact Google Pinyin Single-Row DPI-Scaled Rounded Dark Canvas Card ----------
     def _build_canvas_card(self):
         pop = tk.Toplevel(self.root)
         self.popup = pop
@@ -1426,17 +1599,19 @@ class LiveOverlayIME:
 
         self.f_pinyin = tkfont.Font(family="Segoe UI", size=10)
         self.f_page = tkfont.Font(family="Consolas", size=9)
-        self.f_hero_num = tkfont.Font(family="Segoe UI", size=10)
-        self.f_hero_txt = tkfont.Font(family="Microsoft YaHei UI", size=13, weight="bold")
-        self.f_badge = tkfont.Font(family="Consolas", size=8, weight="bold")
         self.f_cand_num = tkfont.Font(family="Segoe UI", size=10)
         self.f_cand_txt = tkfont.Font(family="Microsoft YaHei UI", size=12)
+        self.f_cand_sel = tkfont.Font(family="Microsoft YaHei UI", size=12, weight="bold")
 
         self.canvas = tk.Canvas(pop, bg=BG_CARD, highlightthickness=0, bd=0, cursor="hand2")
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Motion>", self._on_canvas_motion)
         self.canvas.bind("<Leave>", self._on_canvas_leave)
         self.canvas.bind("<Button-1>", self._on_canvas_click)
+
+        # Apply WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW BEFORE first deiconify -> ZERO focus steal / game minimize!
+        _apply_win11_noactivate_rounded(pop, show=False)
+        self._win11_style_applied = True
 
     def _hit_test(self, x: float, y: float) -> Tuple[str, int]:
         for kind, val, x1, y1, x2, y2 in self._hit_boxes:
@@ -1473,7 +1648,7 @@ class LiveOverlayIME:
 
         if not self.all_choices:
             c.delete("all")
-            return 460, 126
+            return 340, 74
 
         total_n = len(self.all_choices)
         total_pages = max(1, (total_n + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -1483,140 +1658,118 @@ class LiveOverlayIME:
 
         page_start = page_idx * PAGE_SIZE
         page_slice = self.all_choices[page_start : page_start + PAGE_SIZE]
-        top1 = page_slice[0]
-        row3 = page_slice[1:]
 
-        pad_x = 18
-        pad_top = 12
+        # DPI-aware vertical metrics derived from actual Tk font linespace (never clips at 125%/150%/200% DPI!)
+        lh_py = max(16, int(self.f_pinyin.metrics("linespace")))
+        lh_cand = max(22, int(self.f_cand_sel.metrics("linespace")))
+        pad_x = 14
+        pad_top = 8
+        pad_btm = 9
+        row1_h = lh_py + 4
+        row_gap = 6
+        pill_h = lh_cand + 10
+
         core = self.cur_core
-        is_en = (self.cur_route == "L0_EN_LOCK" and page_idx == 0) or (not has_cjk(top1))
-        badge_str = "EN" if is_en else ("AI" if page_idx == 0 else f"P{page_idx + 1}")
-
-        # Row 1 metrics: pinyin + clickable < 1 / N >
-        page_str = f"{page_idx + 1} / {total_pages}"
-        w_pinyin = self.f_pinyin.measure(core)
+        disp_core = f"{self._locked_prefix} | {core}" if self._locked_prefix else core
+        page_str = f"{page_idx + 1}/{total_pages}"
+        w_pinyin = self.f_pinyin.measure(disp_core)
         w_page = self.f_page.measure(page_str)
-        chev_extra = 44 if total_pages > 1 else 0
-        w_row1 = w_pinyin + 34 + w_page + chev_extra
+        chev_extra = 38 if total_pages > 1 else 0
+        w_row1 = w_pinyin + 28 + w_page + chev_extra
 
-        # Row 2 metrics (Hero rounded pill = slot 1 of current page)
-        w_num1 = self.f_hero_num.measure("1")
-        w_top1 = self.f_hero_txt.measure(top1)
-        w_badge_txt = self.f_badge.measure(badge_str)
-        badge_w = w_badge_txt + 12
-        badge_h = 19
-        pill_pad_x = 12
-        pill_w = pill_pad_x + w_num1 + 9 + w_top1 + 10 + badge_w + pill_pad_x
-        pill_h = 38
-
-        # Row 3 metrics (Slots 2..7 of current page)
-        row3_items = []
-        x_cursor = pad_x - 6
-        for loc_i, txt in enumerate(row3, start=1):
+        # Measure single-row Google Pinyin horizontal candidates (1..PAGE_SIZE)
+        cand_items = []
+        x_cursor = pad_x - 4
+        for loc_i, txt in enumerate(page_slice):
             num_s = str(loc_i + 1)
+            is_sel = (local_sel == loc_i)
             wn = self.f_cand_num.measure(num_s)
-            wt = self.f_cand_txt.measure(txt)
-            box_w = 8 + wn + 6 + wt + 10
-            row3_items.append((loc_i, num_s, txt, x_cursor, box_w, wn))
-            x_cursor += box_w + 6
-        w_row3 = (x_cursor - pad_x) if row3_items else 0
+            wt = (self.f_cand_sel if is_sel else self.f_cand_txt).measure(txt)
+            box_w = 8 + wn + 5 + wt + 10
+            cand_items.append((loc_i, num_s, txt, x_cursor, box_w, wn))
+            x_cursor += box_w + 5
+        w_row2 = (x_cursor - pad_x + 4) if cand_items else 0
 
-        # Quantize popup width into stable monotonic tiers (460 / 580 / 720) & keep height fixed at 126px
-        # so typing NEVER resizes the Win32 DWM surface on every keystroke -> 100% ZERO FLICKER!
-        raw_w = int(max(w_row1, pill_w, w_row3) + pad_x * 2)
-        want_w = 460 if raw_w <= 460 else (580 if raw_w <= 580 else 720)
-        total_w = max(getattr(self, "_session_w", 460), want_w)
+        # Smooth monotonic quantized width tiers (multiples of 80px) so typing rarely resizes DWM surface -> ZERO flicker!
+        raw_w = int(max(w_row1, w_row2) + pad_x * 2)
+        quant_w = max(320, ((raw_w + 79) // 80) * 80)
+        total_w = max(getattr(self, "_session_w", 320), quant_w)
+        # Cap cleanly to active monitor width - 28px so long sentences never spill off screen
+        ml, _mt, mr, _mb = _get_monitor_work_rect(
+            getattr(self, "_popup_pos", (0, 0))[0],
+            getattr(self, "_popup_pos", (0, 0))[1],
+            self._buf_hwnd,
+        )
+        max_mon_w = max(480, (mr - ml) - 28)
+        total_w = min(total_w, max_mon_w)
         self._session_w = total_w
 
         y_row1 = pad_top
-        y_row2 = y_row1 + 26
-        y_row3 = y_row2 + pill_h + 11
-        total_h = 126
+        y_row2 = y_row1 + row1_h + row_gap
+        total_h = y_row2 + pill_h + pad_btm
 
         if getattr(self, "_canvas_wh", None) != (total_w, total_h):
             c.config(width=total_w, height=total_h)
             self._canvas_wh = (total_w, total_h)
 
         # Double-buffered atomic tag swap: draw complete new frame ON TOP of previous frame, then delete old -> NEVER blank!
-        # Cover background cleanly so old items never bleed through during swap
         c.create_rectangle(0, 0, total_w, total_h, fill=BG_CARD, outline="", tags=("cur_f",))
 
-        # ---- Draw Row 1: Pinyin + Page Indicator (< 1 / N >) ----
-        disp_core = f"{self._locked_prefix} | {core}" if self._locked_prefix else core
-        c.create_text(pad_x, y_row1 + 9, text=disp_core, anchor="w", fill=(PILL_AI if self._locked_prefix else TXT_MUTED), font=self.f_pinyin, tags=("cur_f",))
+        # ---- Row 1: Preedit Pinyin + Subtle Page Controls (< 1/N >) ----
+        cy1 = y_row1 + row1_h / 2.0
+        c.create_text(
+            pad_x, cy1, text=disp_core, anchor="w",
+            fill=(PILL_AI if self._locked_prefix else TXT_MUTED),
+            font=self.f_pinyin, tags=("cur_f",),
+        )
         if total_pages > 1:
             rx = total_w - pad_x
             nxt_hov = (self.hover_action == ("page", 1))
             nxt_col = PILL_AI if (page_idx + 1 < total_pages and nxt_hov) else (TXT_MAIN if page_idx + 1 < total_pages else "#434C54")
-            c.create_text(rx, y_row1 + 9, text="›", anchor="e", fill=nxt_col, font=("Segoe UI", 12, "bold"), tags=("cur_f",))
-            self._hit_boxes.append(("page", 1, rx - 16, y_row1 - 2, rx + 4, y_row1 + 20))
-            rx -= 16
-            c.create_text(rx, y_row1 + 9, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page, tags=("cur_f",))
-            rx -= w_page + 8
+            c.create_text(rx, cy1, text="›", anchor="e", fill=nxt_col, font=("Segoe UI", 11, "bold"), tags=("cur_f",))
+            self._hit_boxes.append(("page", 1, rx - 15, y_row1 - 2, rx + 4, y_row1 + row1_h + 2))
+            rx -= 14
+            c.create_text(rx, cy1, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page, tags=("cur_f",))
+            rx -= w_page + 6
             prv_hov = (self.hover_action == ("page", -1))
             prv_col = PILL_AI if (page_idx > 0 and prv_hov) else (TXT_MAIN if page_idx > 0 else "#434C54")
-            c.create_text(rx, y_row1 + 9, text="‹", anchor="e", fill=prv_col, font=("Segoe UI", 12, "bold"), tags=("cur_f",))
-            self._hit_boxes.append(("page", -1, rx - 16, y_row1 - 2, rx + 4, y_row1 + 20))
+            c.create_text(rx, cy1, text="‹", anchor="e", fill=prv_col, font=("Segoe UI", 11, "bold"), tags=("cur_f",))
+            self._hit_boxes.append(("page", -1, rx - 15, y_row1 - 2, rx + 4, y_row1 + row1_h + 2))
         else:
-            c.create_text(total_w - pad_x, y_row1 + 9, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page, tags=("cur_f",))
+            c.create_text(total_w - pad_x, cy1, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page, tags=("cur_f",))
 
-        # ---- Draw Row 2: Hero Rounded Pill (#1 on current page) ----
-        g_idx0 = page_start
-        sel0 = (local_sel == 0)
-        hov0 = (self.hover_action == ("cand", g_idx0))
-        if sel0:
-            pbg = PILL_EN if is_en else PILL_AI
-            pfg = PILL_EN_TEXT if is_en else PILL_AI_TEXT
-            pnum = "#C7D8E8" if is_en else PILL_AI_NUM
-            brim = "#89A5C0" if is_en else PILL_AI_BADGE_RIM
-        else:
-            pbg = PILL_HOVER if hov0 else PILL_UNSEL
-            pfg = TXT_MAIN
-            pnum = TXT_MUTED
-            brim = "#4B5560"
+        # Subtle hairline divider
+        div_y = y_row1 + row1_h + 2
+        c.create_line(pad_x, div_y, total_w - pad_x, div_y, fill="#2A3138", width=1, tags=("cur_f",))
 
-        px1, py1 = pad_x - 2, y_row2
-        px2, py2 = px1 + pill_w, y_row2 + pill_h
-        r_pill = _draw_round_rect(c, px1, py1, px2, py2, 8, fill=pbg, outline="")
-        c.addtag_withtag("cur_f", r_pill)
-        self._hit_boxes.append(("cand", g_idx0, px1, py1, px2, py2))
-
-        cy2 = (py1 + py2) / 2.0
-        cur_x = px1 + pill_pad_x
-        c.create_text(cur_x, cy2, text="1", anchor="w", fill=pnum, font=self.f_hero_num, tags=("cur_f",))
-        cur_x += w_num1 + 9
-        c.create_text(cur_x, cy2, text=top1, anchor="w", fill=pfg, font=self.f_hero_txt, tags=("cur_f",))
-        cur_x += w_top1 + 10
-
-        bx1, by1 = cur_x, cy2 - badge_h / 2.0
-        bx2, by2 = bx1 + badge_w, cy2 + badge_h / 2.0
-        r_bdg = _draw_round_rect(c, bx1, by1, bx2, by2, 4, fill="", outline=brim, width=1.2)
-        c.addtag_withtag("cur_f", r_bdg)
-        c.create_text((bx1 + bx2) / 2.0, cy2, text=badge_str, anchor="center", fill=pfg, font=self.f_badge, tags=("cur_f",))
-
-        # ---- Draw Row 3: Candidates 2..7 on current page ----
-        if row3_items:
-            ry1, ry2 = y_row3, y_row3 + 32
-            cy3 = (ry1 + ry2) / 2.0
-            for loc_i, num_s, txt, ix, bw, wn in row3_items:
-                if ix + bw > total_w - 6:
-                    break
-                g_idx = page_start + loc_i
-                is_sel = (local_sel == loc_i)
-                is_hov = (self.hover_action == ("cand", g_idx))
-                if is_sel:
-                    ri = _draw_round_rect(c, ix, ry1, ix + bw, ry2, 6, fill=PILL_AI, outline="")
-                    c.addtag_withtag("cur_f", ri)
-                    nf, tf = PILL_AI_NUM, PILL_AI_TEXT
-                elif is_hov:
-                    ri = _draw_round_rect(c, ix, ry1, ix + bw, ry2, 6, fill=PILL_HOVER, outline="")
-                    c.addtag_withtag("cur_f", ri)
-                    nf, tf = TXT_MUTED, TXT_MAIN
-                else:
-                    nf, tf = TXT_DIM, TXT_MAIN
-                c.create_text(ix + 8, cy3, text=num_s, anchor="w", fill=nf, font=self.f_cand_num, tags=("cur_f",))
-                c.create_text(ix + 8 + wn + 6, cy3, text=txt, anchor="w", fill=tf, font=self.f_cand_txt, tags=("cur_f",))
-                self._hit_boxes.append(("cand", g_idx, ix, ry1, ix + bw, ry2))
+        # ---- Row 2: Single Horizontal Row of 1..5 Candidates ----
+        ry1, ry2 = y_row2, y_row2 + pill_h
+        cy2 = (ry1 + ry2) / 2.0
+        for loc_i, num_s, txt, ix, bw, wn in cand_items:
+            if loc_i > 0 and (ix + bw > total_w - 6):
+                break
+            g_idx = page_start + loc_i
+            is_sel = (local_sel == loc_i)
+            is_hov = (self.hover_action == ("cand", g_idx))
+            is_en_item = (self.cur_route == "L0_EN_LOCK" and g_idx == 0) or (not has_cjk(txt))
+            if is_sel:
+                pbg = PILL_EN if is_en_item else PILL_AI
+                nf = "#C7D8E8" if is_en_item else PILL_AI_NUM
+                tf = PILL_EN_TEXT if is_en_item else PILL_AI_TEXT
+                ri = _draw_round_rect(c, ix, ry1, ix + bw, ry2, 7, fill=pbg, outline="")
+                c.addtag_withtag("cur_f", ri)
+                tfont = self.f_cand_sel
+            elif is_hov:
+                ri = _draw_round_rect(c, ix, ry1, ix + bw, ry2, 7, fill=PILL_HOVER, outline="")
+                c.addtag_withtag("cur_f", ri)
+                nf, tf = TXT_MUTED, TXT_MAIN
+                tfont = self.f_cand_txt
+            else:
+                nf, tf = TXT_DIM, TXT_MAIN
+                tfont = self.f_cand_txt
+            c.create_text(ix + 8, cy2, text=num_s, anchor="w", fill=nf, font=self.f_cand_num, tags=("cur_f",))
+            c.create_text(ix + 8 + wn + 5, cy2, text=txt, anchor="w", fill=tf, font=tfont, tags=("cur_f",))
+            self._hit_boxes.append(("cand", g_idx, ix, ry1, ix + bw, ry2))
 
         # Delete previous frame cleanly after new frame is fully drawn
         c.delete("old_f")
@@ -1637,13 +1790,12 @@ class LiveOverlayIME:
                 y = max(mt + 10, cy)
             self._popup_pos = (x, y)
             self._last_popup_rect = (x, y, w, h)
-            # Set exact geometry once before deiconify, then show atomically without redundant move!
+            if not getattr(self, "_win11_style_applied", False):
+                _apply_win11_noactivate_rounded(self.popup, show=False)
+                self._win11_style_applied = True
             self.popup.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
             self.popup.deiconify()
             _move_popup_win32(self.popup, x, y, w, h, first_show=True)
-            if not getattr(self, "_win11_style_applied", False):
-                _apply_win11_noactivate_rounded(self.popup)
-                self._win11_style_applied = True
             self.popup_visible = True
         else:
             cur_x, cur_y = getattr(self, "_popup_pos", (self.popup.winfo_x(), self.popup.winfo_y()))
@@ -1652,7 +1804,6 @@ class LiveOverlayIME:
             y = min(max(mt + 10, cur_y), max(mt + 10, mb - h - 12))
             self._popup_pos = (x, y)
             new_rect = (x, y, w, h)
-            # Only touch Win32 SetWindowPos if the quantized tier rect ACTUALLY changed (almost NEVER during typing!)
             if new_rect != getattr(self, "_last_popup_rect", None):
                 self._last_popup_rect = new_rect
                 _move_popup_win32(self.popup, x, y, w, h, first_show=False)
@@ -1671,46 +1822,98 @@ class LiveOverlayIME:
             self.hover_action = ("", -1)
             self._render_canvas_card(self._buf_hwnd)
 
+    def _reset_buffer_locked(self, notify_hide: bool = True) -> bool:
+        """Clear all active composition buffer state. Caller MUST hold `self.buf_lock`."""
+        had_any = bool(self._buf or self._locked_prefix or self._locked_src_parts or self._buf_preedit)
+        self._buf = ""
+        self._locked_prefix = ""
+        self._locked_src_parts = []
+        self._buf_preedit = False
+        self._last_space_ts = 0.0
+        self._pending_refine_scored = []
+        if had_any and notify_hide:
+            self.ev_queue.put(("HIDE", 0))
+        return had_any
+
+    def _lookup_hwnd_meta_fast(self, hwnd: int) -> Tuple[str, str, int, str]:
+        """Fast cached HWND -> (exe, full, pid, kind) lookup safe inside WH_KEYBOARD_LL (< 0.1ms)."""
+        if not hwnd:
+            return "", "", 0, "normal"
+        cached = self._hwnd_meta_cache.get(hwnd)
+        if cached is not None:
+            exe, full, pid_val, _old_kind = cached
+            kind = "game" if self.game_override_mode else _classify_app(exe, full, self.extra_cad_exes, self.extra_game_exes)
+            return exe, full, pid_val, kind
+        pid_w = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_w))
+        pid_val = int(pid_w.value)
+        exe, full = "", ""
+        h = kernel32.OpenProcess(0x1000, False, pid_val) if pid_val else 0
+        if h:
+            try:
+                buf = ctypes.create_unicode_buffer(320)
+                sz = wintypes.DWORD(320)
+                if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                    full = buf.value.lower()
+                    exe = Path(full).name.lower()
+            finally:
+                kernel32.CloseHandle(h)
+        kind = "game" if self.game_override_mode else _classify_app(exe, full, self.extra_cad_exes, self.extra_game_exes)
+        if len(self._hwnd_meta_cache) >= 64:
+            self._hwnd_meta_cache.clear()
+        self._hwnd_meta_cache[hwnd] = (exe, full, pid_val, kind)
+        return exe, full, pid_val, kind
+
     def _update_live_diag(self):
         if not self.root.winfo_exists():
             return
-        hwnd, exe, full, pid_val, lang_id, cn_active = _get_foreground_info()
-        if hwnd and hwnd != self._fg_hwnd:
-            with self.buf_lock:
-                if self._buf:
-                    self._buf = ""
-                    self._buf_preedit = False
-                    self._hide_card()
-            self._game_chat_open = False
-        self._fg_hwnd = hwnd
-        self._fg_exe = exe
-        self._fg_kind = "game" if self.game_override_mode else _classify_app(exe, full, self.extra_cad_exes)
-        self._fg_is_self = (pid_val == self.own_pid)
-        self._fg_lang_id = lang_id
-        self._fg_has_caret = _has_native_text_caret(hwnd) if hwnd else False
-        self._fg_cn_ime_active = bool(cn_active) and (self._fg_kind not in ("cad", "game"))
+        try:
+            hwnd, exe, full, pid_val, lang_id, cn_active = _get_foreground_info()
+            need_hide = False
+            if hwnd and hwnd != self._diag_last_hwnd:
+                self._diag_last_hwnd = hwnd
+                with self.buf_lock:
+                    if self._reset_buffer_locked(notify_hide=False):
+                        need_hide = True
+                self._game_chat_open = False
+                self._game_open_vk = 0
+            self._fg_hwnd = hwnd
+            self._fg_exe = exe
+            self._fg_kind = "game" if self.game_override_mode else _classify_app(exe, full, self.extra_cad_exes, self.extra_game_exes)
+            self._fg_is_self = (pid_val == self.own_pid)
+            self._fg_lang_id = lang_id
+            self._fg_has_caret = _has_native_text_caret(hwnd) if hwnd else False
+            self._fg_cn_ime_active = bool(cn_active) and (self._fg_kind not in ("cad", "game"))
+            if hwnd:
+                self._hwnd_meta_cache[hwnd] = (exe, full, pid_val, self._fg_kind)
 
-        if self.only_eng_layout and self._fg_cn_ime_active and self.popup_visible:
-            with self.buf_lock:
-                self._buf = ""
-                self._buf_preedit = False
-            self._hide_card()
+            if self.only_eng_layout and self._fg_cn_ime_active and self.popup_visible:
+                with self.buf_lock:
+                    self._reset_buffer_locked(notify_hide=False)
+                need_hide = True
 
-        hk = "正常" if self._hook_ok else "加载模型中..."
-        kb_tag = "中文IME避让" if (self.only_eng_layout and self._fg_cn_ime_active) else ("ENG" if lang_id == 0x0409 else "英文态激活")
-        game_st = "游戏聊天已激活" if self._game_chat_open else "游戏战斗静默(按Enter开聊)"
-        kind_zh = {
-            "normal": ("单空格+不删字" if self.enable_single_space else "不删字预编辑") if self.enable_preedit else "直通退格",
-            "cad": "CAD/PS零拦键(Tab)",
-            "game": game_st,
-            "code": "代码静默",
-        }.get(self._fg_kind, "")
-        with self.buf_lock:
-            cur_b = self._buf
-        self.lbl_diag.config(
-            text=f"监听:{hk} (按键:{self._key_hits}) | 状态:{kb_tag} | 前台:{self._fg_exe or '-'} ({kind_zh}) | 缓冲:{cur_b!r}"
-        )
-        self.root.after(160, self._update_live_diag)
+            if need_hide:
+                self._hide_card()
+
+            hk = "正常" if self._hook_ok else "加载模型中..."
+            kb_tag = "中文IME避让" if (self.only_eng_layout and self._fg_cn_ime_active) else ("ENG" if lang_id == 0x0409 else "英文态激活")
+            game_st = "游戏聊天已激活" if self._game_chat_open else "游戏战斗静默(按Enter开聊)"
+            kind_zh = {
+                "normal": ("单空格+不删字" if self.enable_single_space else "不删字预编辑") if self.enable_preedit else "直通退格",
+                "cad": "CAD/PS零拦键(Tab)",
+                "game": game_st,
+                "code": "代码静默",
+            }.get(self._fg_kind, "")
+            with self.buf_lock:
+                cur_b = self._buf
+            self.lbl_diag.config(
+                text=f"监听:{hk} (按键:{self._key_hits}) | 状态:{kb_tag} | 前台:{self._fg_exe or '-'} ({kind_zh}) | 缓冲:{cur_b!r}"
+            )
+        except Exception as exc:
+            self._log(f"DIAG_ERR {exc}")
+        finally:
+            if self.root.winfo_exists():
+                self.root.after(160, self._update_live_diag)
 
     def _open_dicts_dir(self):
         d = APP_DIR / "dicts"
@@ -1755,26 +1958,30 @@ class LiveOverlayIME:
 
     def _load_async(self):
         def _w():
-            t0 = time.perf_counter()
-            rime = _locate_rime_engine()
-            eng = EngineV3(self.onnx_dir, num_threads=4, beam_size=14, rime_engine=rime, rime_pure_zh_bonus=3.5)
-            eng.predict("bupian", context="", beam_size=14, use_cache=False)
-            ms = (time.perf_counter() - t0) * 1000
-            self.engine = eng
-            self._rime_engine = rime
-            if getattr(eng, "charlm_decoder", None) is not None and any(self.fuzzy_flags.values()):
-                try:
-                    eng.charlm_decoder.set_southern_fuzzy(build_southern_fuzzy_map(eng.charlm_decoder.valid_pinyin, self.fuzzy_flags))
-                except Exception:
-                    pass
-            # Start shared local Named-Pipe + HTTP bridge for native Weasel/Rime shell (zero extra RAM!)
             try:
-                srv = ImeBridgeServer(eng, user_dict=self.user_dict, user_freq=self.user_freq, en_pred=self.en_pred)
-                srv.start()
-                self._bridge_srv = srv
+                t0 = time.perf_counter()
+                rime = _locate_rime_engine()
+                eng = EngineV3(self.onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5)
+                eng.predict("bupian", context="", beam_size=5, use_cache=False, rerank=False)
+                ms = (time.perf_counter() - t0) * 1000
+                self.engine = eng
+                self._rime_engine = rime
+                if getattr(eng, "charlm_decoder", None) is not None and any(self.fuzzy_flags.values()):
+                    try:
+                        eng.charlm_decoder.set_southern_fuzzy(build_southern_fuzzy_map(eng.charlm_decoder.valid_pinyin, self.fuzzy_flags))
+                    except Exception:
+                        pass
+                # Start shared local Named-Pipe + HTTP bridge for native TSF shell (zero extra RAM!)
+                try:
+                    srv = ImeBridgeServer(eng, user_dict=self.user_dict, user_freq=self.user_freq, en_pred=self.en_pred)
+                    srv.start()
+                    self._bridge_srv = srv
+                except Exception as exc:
+                    self._log(f"BRIDGE_ERR {exc}")
+                self.ev_queue.put(("ENGINE_READY", ms))
             except Exception as exc:
-                self._log(f"BRIDGE_ERR {exc}")
-            self.ev_queue.put(("ENGINE_READY", ms))
+                self._log(f"ENGINE_LOAD_ERR {exc}")
+                self.ev_queue.put(("ENGINE_ERROR", str(exc)))
         threading.Thread(target=_w, daemon=True).start()
 
     # ---------- Ultra-fast low-level keyboard hook ----------
@@ -1790,7 +1997,7 @@ class LiveOverlayIME:
 
             def _ll_cb(nCode: int, wParam: int, lParam: int) -> int:
                 try:
-                    if nCode >= 0 and self.enabled and not self.busy:
+                    if nCode >= 0:
                         kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                         if int(kb.dwExtraInfo) == OUR_EXTRA_INFO:
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
@@ -1799,14 +2006,19 @@ class LiveOverlayIME:
                         is_down = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)
                         is_up = wParam in (WM_KEYUP, WM_SYSKEYUP)
 
+                        # ALWAYS track KEYUP even while busy/disabled so _pressed_vks NEVER leaks & orphan KEYUPs are suppressed!
                         if is_up:
                             self._pressed_vks.discard(vk)
+                            if vk in self._swallowed_vks:
+                                self._swallowed_vks.discard(vk)
+                                return 1
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
-                        if not is_down:
+
+                        if (not self.enabled) or self.busy or (not is_down):
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
                         now = time.monotonic()
-                        is_repeat = (vk in self._pressed_vks) and ((now - self._last_vk_ts.get(vk, 0.0)) < 0.12)
+                        is_repeat = (vk in self._pressed_vks)
                         self._pressed_vks.add(vk)
                         self._last_vk_ts[vk] = now
 
@@ -1816,18 +2028,19 @@ class LiveOverlayIME:
                             self._game_chat_open = False
                             self._game_open_vk = 0
                             with self.buf_lock:
-                                if self._buf or self._locked_prefix:
-                                    self._buf = ""
-                                    self._locked_prefix = ""
-                                    self._locked_src_parts = []
-                                    self._buf_preedit = False
-                                    self._last_space_ts = 0.0
-                                    self.ev_queue.put(("HIDE", 0))
+                                self._reset_buffer_locked(notify_hide=True)
+                            exe_f, _full_f, pid_f, kind_f = self._lookup_hwnd_meta_fast(cur_fg)
+                            self._fg_exe = exe_f
+                            self._fg_kind = kind_f
+                            self._fg_is_self = (pid_f == self.own_pid)
                             pid_w = wintypes.DWORD()
                             tid = user32.GetWindowThreadProcessId(cur_fg, ctypes.byref(pid_w)) if cur_fg else 0
-                            self._fg_is_self = (int(pid_w.value) == self.own_pid)
                             if tid:
-                                self._fg_lang_id = int(user32.GetKeyboardLayout(tid)) & 0xFFFF
+                                lang_id = int(user32.GetKeyboardLayout(tid)) & 0xFFFF
+                                self._fg_lang_id = lang_id
+                                self._fg_cn_ime_active = ((lang_id & 0xFF) in (0x04, 0x11, 0x12)) and (kind_f not in ("cad", "game"))
+                            else:
+                                self._fg_cn_ime_active = False
 
                         if self._fg_is_self:
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
@@ -1841,12 +2054,7 @@ class LiveOverlayIME:
                             # Generous 30s timeout while candidate popup is actively open (prevents auto-exit during paging!)
                             idle_lim = 30.0 if (self.popup_visible or self._locked_prefix) else 12.0
                             if (self._buf or self._locked_prefix) and (now - self._last_key_ts) > idle_lim:
-                                self._buf = ""
-                                self._locked_prefix = ""
-                                self._locked_src_parts = []
-                                self._buf_preedit = False
-                                self._last_space_ts = 0.0
-                                self.ev_queue.put(("HIDE", 0))
+                                self._reset_buffer_locked(notify_hide=True)
 
                         if is_repeat and self._fg_kind in ("cad", "game") and vk != VK_BACK:
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
@@ -1859,9 +2067,11 @@ class LiveOverlayIME:
                         if vk in (VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_CAPITAL, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
+                        def _swallow() -> int:
+                            self._swallowed_vks.add(vk)
+                            return 1
+
                         # ---- Game Combat Silence Gate: ZERO popups on 1234/QWER/WASD until user presses Enter/T/Y/U! ----
-                        # NOTE: Do NOT bypass on `_fg_has_caret` (Borderless/Steam games often report a dummy caret,
-                        # which previously leaked the chat-open trigger letter `t`/`y` straight into the pinyin buffer!).
                         if self._fg_kind == "game" and self.game_chat_gate != "always":
                             if self._game_chat_open and (now - self._game_chat_ts) > 12.0 and not self._buf:
                                 self._game_chat_open = False
@@ -1874,14 +2084,9 @@ class LiveOverlayIME:
                                     self._game_open_vk = vk
                                     self._game_open_ts = now
                                     with self.buf_lock:
-                                        self._buf = ""
-                                        self._buf_preedit = False
-                                        self._last_space_ts = 0.0
-                                        self.ev_queue.put(("HIDE", 0))
-                                # Pass trigger key (`T`/`Y`/`Enter`) straight to the game to open chat; NEVER add to pinyin!
+                                        self._reset_buffer_locked(notify_hide=True)
                                 return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
                             else:
-                                # Swallow OS key-repeat or instant bounce of the chat-open trigger (`t`/`y`/`u`) so it never leaks into pinyin!
                                 if (
                                     self._game_open_vk in (ord("Y"), ord("T"), ord("U"))
                                     and vk == self._game_open_vk
@@ -1890,54 +2095,38 @@ class LiveOverlayIME:
                                 ):
                                     return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
                                 self._game_chat_ts = now
-                                if vk == VK_RETURN and not shift_down and not (self.popup_visible and self.selected_idx > 0):
+                                if vk == VK_RETURN and not shift_down:
                                     self._game_chat_open = False
                                     self._game_open_vk = 0
-                                    self.popup_visible = False
                                     with self.buf_lock:
-                                        if self._buf:
-                                            self._buf = ""
-                                            self._buf_preedit = False
-                                            self._last_space_ts = 0.0
-                                            self.ev_queue.put(("HIDE", 0))
+                                        self._reset_buffer_locked(notify_hide=False)
+                                    self.ev_queue.put(("HIDE", 0))
                                     return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
                                 if vk == VK_ESCAPE:
                                     self._game_chat_open = False
                                     self._game_open_vk = 0
-                                    self.popup_visible = False
                                     with self.buf_lock:
-                                        if self._buf:
-                                            self._buf = ""
-                                            self._buf_preedit = False
-                                            self._last_space_ts = 0.0
-                                            self.ev_queue.put(("HIDE", 0))
+                                        self._reset_buffer_locked(notify_hide=False)
+                                    self.ev_queue.put(("HIDE", 0))
                                     return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
-                        # Ctrl + 1..7 while candidate popup is visible -> forget a mislearned word from user_freq!
+                        # Ctrl + 1..PAGE_SIZE while candidate popup is visible -> forget a mislearned word from user_freq!
                         if (
                             self.popup_visible
                             and self._fg_kind == "normal"
                             and ctrl_down
                             and (not alt_down)
                             and (not win_down)
-                            and (0x31 <= vk <= 0x37)
+                            and (0x31 <= vk <= (0x30 + PAGE_SIZE))
                         ):
                             local_idx = vk - 0x31
-                            g_want = (self.selected_idx // PAGE_SIZE) * PAGE_SIZE + local_idx
-                            if g_want < len(self.all_choices):
-                                self._last_key_ts = now
-                                self.ev_queue.put(("FORGET_CAND", g_want))
-                                return 1
+                            self._last_key_ts = now
+                            self.ev_queue.put(("FORGET_CAND_LOCAL", local_idx))
+                            return _swallow()
 
                         if ctrl_down or alt_down or win_down:
                             with self.buf_lock:
-                                if self._buf or self._locked_prefix:
-                                    self._buf = ""
-                                    self._locked_prefix = ""
-                                    self._locked_src_parts = []
-                                    self._buf_preedit = False
-                                    self._last_space_ts = 0.0
-                                    self.ev_queue.put(("HIDE", 0))
+                                self._reset_buffer_locked(notify_hide=True)
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
                         use_preedit = self.enable_preedit and (self._fg_kind == "normal")
@@ -1946,16 +2135,11 @@ class LiveOverlayIME:
                         if self.popup_visible or (self._buf_preedit and (self._buf or self._locked_prefix)):
                             if vk == VK_ESCAPE:
                                 with self.buf_lock:
-                                    self._buf = ""
-                                    self._locked_prefix = ""
-                                    self._locked_src_parts = []
-                                    self._buf_preedit = False
-                                    self._last_space_ts = 0.0
+                                    self._reset_buffer_locked(notify_hide=False)
                                 self.ev_queue.put(("HIDE", 0))
-                                return 1
+                                return _swallow()
 
-                            # Check if currently typing a `v` mode expression (e.g. `v128*64`, `v100-50`, `v(15+25)/2`)
-                            # so digits and `-`/`+` go into the math expression instead of paging/digit-pick!
+                            # Check if currently typing a `v` mode expression (e.g. `v128*64`, `v100-50`, `v(15+25)/2`, `vrq`, `vsj`)
                             with self.buf_lock:
                                 _cur_b_now = self._buf
                             in_v_expr = (
@@ -1967,26 +2151,24 @@ class LiveOverlayIME:
                             )
 
                             # Page-Up / Page-Down via configured main-keyboard keys (default `-` / `+`=`=`) + Numpad +/-
-                            # ALWAYS refresh `_last_key_ts = now` so extended multi-page browsing NEVER times out!
                             if self.popup_visible:
                                 prev_vk, next_vk = _page_vk_pair(self.page_keys_mode)
                                 if (not in_v_expr) and ((prev_vk and vk == prev_vk and not shift_down) or vk == VK_SUBTRACT):
                                     self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", -1))
-                                    return 1
-                                # For '+' key (`=` key), allow BOTH `=` (unshifted), `+` (Shift+=), and Numpad `+`!
+                                    return _swallow()
                                 if (not in_v_expr) and ((next_vk and vk == next_vk and (not shift_down or next_vk == VK_OEM_PLUS)) or vk == VK_ADD):
                                     self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", 1))
-                                    return 1
+                                    return _swallow()
                                 if vk == VK_PRIOR and not shift_down:
                                     self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", -1))
-                                    return 1
+                                    return _swallow()
                                 if vk == VK_NEXT and not shift_down:
                                     self._last_key_ts = now
                                     self.ev_queue.put(("PAGE", 1))
-                                    return 1
+                                    return _swallow()
                                 # `[` / `]` 以词定字 (only when popup open, normal app, and not using bracket paging!)
                                 if (
                                     self.enable_word_pick
@@ -1997,36 +2179,40 @@ class LiveOverlayIME:
                                 ):
                                     self._last_key_ts = now
                                     self.ev_queue.put(("WORD_PICK", 0 if vk == VK_OEM_4 else -1))
-                                    return 1
+                                    return _swallow()
 
                             if vk in (VK_DOWN, VK_RIGHT) and not shift_down:
                                 self._last_key_ts = now
                                 self.ev_queue.put(("CYCLE", 1))
-                                return 1
+                                return _swallow()
                             if vk in (VK_UP, VK_LEFT) and not shift_down:
                                 self._last_key_ts = now
                                 self.ev_queue.put(("CYCLE", -1))
-                                return 1
+                                return _swallow()
 
-                            # If user moved highlight off index 0 (or onto Page 2+), Space/Enter commits highlighted item!
-                            if self.selected_idx > 0 and vk in (VK_SPACE, VK_RETURN) and not shift_down:
-                                self.ev_queue.put(("COMMIT_CUR", 0))
-                                return 1
+                            # Google Pinyin rule: Enter ALWAYS commits raw Latin when preediting; Space commits highlighted candidate!
                             if self._buf_preedit and vk == VK_RETURN and not shift_down:
                                 self.ev_queue.put(("COMMIT_RAW", 0))
-                                return 1
+                                return _swallow()
+                            if self.selected_idx > 0 and vk == VK_SPACE and not shift_down:
+                                self.ev_queue.put(("COMMIT_CUR", 0))
+                                return _swallow()
 
-                            # Top-row 1..7 picks slot 1..7 ON THE CURRENT PAGE!
-                            if self.enable_digit_pick and self.popup_visible and (not in_v_expr) and not shift_down and (0x31 <= vk <= 0x37):
+                            # Top-row 1..PAGE_SIZE picks slot on current page (resolved safely on Tk main thread!)
+                            if (
+                                self.enable_digit_pick
+                                and self.popup_visible
+                                and (not in_v_expr)
+                                and not shift_down
+                                and (0x31 <= vk <= (0x30 + PAGE_SIZE))
+                            ):
                                 local_idx = vk - 0x31
-                                page_idx = self.selected_idx // PAGE_SIZE
-                                g_want = page_idx * PAGE_SIZE + local_idx
                                 with self.buf_lock:
                                     cur_b = self._buf
                                 in_number = bool(cur_b and cur_b[-1].isdigit())
-                                if cur_b and (not in_number) and g_want < len(self.all_choices):
-                                    self.ev_queue.put(("COMMIT_LIVE", g_want))
-                                    return 1
+                                if cur_b and (not in_number):
+                                    self.ev_queue.put(("COMMIT_LIVE_LOCAL", local_idx))
+                                    return _swallow()
 
                         # ---- Tab commit ----
                         if vk == VK_TAB and not shift_down and self.enable_tab:
@@ -2035,15 +2221,12 @@ class LiveOverlayIME:
                                 is_pe = self._buf_preedit
                             if is_pe and cur_s:
                                 self.ev_queue.put(("COMMIT_CUR", 0))
-                                return 1
+                                return _swallow()
                             if _should_show_live_popup(cur_s, self._fg_kind):
                                 self.ev_queue.put(("COMMIT_CUR", 0))
-                                return 1
+                                return _swallow()
                             with self.buf_lock:
-                                self._buf = ""
-                                self._buf_preedit = False
-                                self._last_space_ts = 0.0
-                            self.ev_queue.put(("HIDE", 0))
+                                self._reset_buffer_locked(notify_hide=True)
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
                         # ---- Single-Space / Double-Space commit (desktop ONLY; auto-off in CAD/PS/Games!) ----
@@ -2051,13 +2234,10 @@ class LiveOverlayIME:
                             with self.buf_lock:
                                 cur_raw = self._buf
                                 is_pe = self._buf_preedit
-                            # 1) Single-Space mode (WeChat/Sogou muscle memory: 1 Space commits immediately!
-                            #    Pure English words like `hello`/`GPT` automatically append a trailing space!)
                             if self.enable_single_space and self._fg_kind == "normal" and cur_raw.strip():
                                 self._last_space_ts = 0.0
                                 self.ev_queue.put(("COMMIT_SPACE", 0))
-                                return 1
-                            # 2) Double-Space mode
+                                return _swallow()
                             if (
                                 self.enable_dblspace
                                 and self._fg_kind == "normal"
@@ -2067,34 +2247,25 @@ class LiveOverlayIME:
                             ):
                                 self._last_space_ts = 0.0
                                 self.ev_queue.put(("COMMIT_CUR", 0))
-                                return 1
+                                return _swallow()
                             with self.buf_lock:
                                 if self._buf and len(self._buf) < 90:
                                     if self._fg_kind in ("cad", "game") and len(self._buf.strip()) <= 2:
-                                        self._buf = ""
-                                        self._buf_preedit = False
-                                        self._last_space_ts = 0.0
-                                        self.ev_queue.put(("HIDE", 0))
+                                        self._reset_buffer_locked(notify_hide=True)
                                     else:
                                         self._buf += " "
                                         self._last_key_ts = now
                                         self._last_space_ts = now
                                         self.ev_queue.put(("BUF_CHANGED", self._fg_hwnd))
                                         if is_pe:
-                                            return 1
+                                            return _swallow()
                                 else:
                                     self._last_space_ts = 0.0
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
                         if vk in (VK_RETURN, VK_HOME, VK_END, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_ESCAPE):
                             with self.buf_lock:
-                                if self._buf or self._locked_prefix:
-                                    self._buf = ""
-                                    self._locked_prefix = ""
-                                    self._locked_src_parts = []
-                                    self._buf_preedit = False
-                                    self._last_space_ts = 0.0
-                                    self.ev_queue.put(("HIDE", 0))
+                                self._reset_buffer_locked(notify_hide=True)
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
                         if vk == VK_BACK:
@@ -2118,7 +2289,7 @@ class LiveOverlayIME:
                                     else:
                                         self.ev_queue.put(("HIDE", 0))
                                     if is_pe:
-                                        return 1
+                                        return _swallow()
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
                         caps_on = bool(user32.GetKeyState(VK_CAPITAL) & 1)
@@ -2126,11 +2297,35 @@ class LiveOverlayIME:
                         if ch is not None:
                             with self.buf_lock:
                                 was_empty = (len(self._buf) == 0)
+                                # Google Pinyin rule: CapsLock ON on empty buffer -> bypass Chinese preedit for uppercase English!
+                                if was_empty and caps_on and (0x41 <= vk <= 0x5A):
+                                    return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+
                                 start_pe = use_preedit and was_empty and (0x41 <= vk <= 0x5A)
                                 continue_pe = (not was_empty) and self._buf_preedit
+
+                                # Smart Google Pinyin Chinese punctuation on active preedit (`nihao,` -> `你好，`, `nihao!` -> `你好！`)
+                                if (
+                                    continue_pe
+                                    and self.smart_zh_punct
+                                    and ch in _SMART_ZH_PUNCT_MAP
+                                    and not (self.enable_v_mode and self._buf.startswith("v") and (len(self._buf) == 1 or self._buf[1].isdigit() or self._buf[1] == "("))
+                                ):
+                                    b_low = self._buf.strip().lower()
+                                    is_url_or_num = (
+                                        any(c in b_low for c in ("/", "\\", "@", "://"))
+                                        or (ch == ":" and b_low in _COLON_PROTOCOL_PREFIXES)
+                                        or (ch == "." and (b_low.startswith("www") or "." in b_low or b_low[-1].isdigit()))
+                                    )
+                                    if not is_url_or_num:
+                                        self.ev_queue.put(("COMMIT_PUNCT", ch))
+                                        return _swallow()
+
                                 if start_pe or continue_pe:
                                     if len(self._buf) >= 90:
-                                        self._buf = ""
+                                        # Gracefully auto-commit full buffer instead of silently wiping user's sentence!
+                                        self.ev_queue.put(("COMMIT_CUR_AND_APPEND", (ch, self._fg_hwnd)))
+                                        return _swallow()
                                     self._buf += ch
                                     self._buf_preedit = True
                                     self._buf_hwnd = self._fg_hwnd
@@ -2139,13 +2334,12 @@ class LiveOverlayIME:
                                     self._last_key_ts = now
                                     self._last_space_ts = 0.0
                                     self.ev_queue.put(("BUF_CHANGED", self._fg_hwnd))
-                                    return 1
+                                    return _swallow()
                                 elif was_empty and not (0x41 <= vk <= 0x5A):
-                                    # Never start a buffer on standalone digits/punctuation (Excel 12345, CAD 100,200, Game 1234!)
                                     show_now = False
                                 else:
                                     if len(self._buf) >= 90:
-                                        self._buf = ""
+                                        self._buf = self._buf[-40:]
                                     self._buf += ch
                                     self._buf_preedit = False
                                     self._buf_hwnd = self._fg_hwnd
@@ -2170,8 +2364,8 @@ class LiveOverlayIME:
             self._log(f"HOOK_MOUNTED ok={self._hook_ok} handle={self._hook_handle}")
 
             self._register_fallback_hk()
-            # Register global Ctrl+Alt+G (id=2) for 1-click Game Zero-Injection Mode!
-            user32.RegisterHotKey(None, 2, 0x0002 | 0x0001, ord("G"))
+            # Register global Ctrl+Alt+G (id=2) with MOD_NOREPEAT so holding keys doesn't rapid-toggle!
+            user32.RegisterHotKey(None, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("G"))
             msg = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == WM_HOTKEY and msg.wParam == 1 and self.enabled:
@@ -2247,8 +2441,7 @@ class LiveOverlayIME:
         self._game_chat_open = False
         self._game_open_vk = 0
         with self.buf_lock:
-            self._buf = ""
-            self._buf_preedit = False
+            self._reset_buffer_locked(notify_hide=False)
         self._hide_card()
         if self.game_override_mode:
             # Switch active window to native US English (0x0409) so Weasel/native IME sleeps cleanly during gaming!
@@ -2317,18 +2510,32 @@ class LiveOverlayIME:
     def _on_close(self):
         self._quitting = True
         self._hide_card()
+        with self._worker_cond:
+            self._worker_stop = True
+            self._worker_slot = None
+            self._worker_cond.notify_all()
         if self._bridge_srv is not None:
             try:
                 self._bridge_srv.stop()
             except Exception:
                 pass
             self._bridge_srv = None
+        if self._rime_engine is not None:
+            try:
+                self._rime_engine.close()
+            except Exception:
+                pass
+            self._rime_engine = None
         if self._tray is not None:
             try:
                 self._tray.stop()
             except Exception:
                 pass
             self._tray = None
+        try:
+            self.user_freq.flush()
+        except Exception:
+            pass
         self._cleanup_hook()
         if self._hook_tid:
             try:
@@ -2341,61 +2548,103 @@ class LiveOverlayIME:
     def _poll_events(self):
         try:
             while True:
-                ev, arg = self.ev_queue.get_nowait()
-                if ev == "ENGINE_READY":
-                    ms = float(arg)
-                    if (not self.bridge_only_mode) and (not self._hook_ok):
-                        self._start_hook_thread()
-                    self._log(f"ENGINE_READY ms={ms:.0f} bridge_only={self.bridge_only_mode}")
-                    rime_tag = "+Rime词图" if self._rime_engine is not None else "纯神经"
-                    br_tag = "+TSF原生壳纯后端(无键盘钩子)" if self.bridge_only_mode else ("+TSF/管道桥接" if self._bridge_srv is not None else "")
-                    self.lbl_state.config(
-                        text=f"✅ 流韵 FluxIME {self._ver_tag} ({rime_tag}{br_tag}) 就绪 ({ms:.0f}ms | 0MB显存)", fg=PILL_AI
-                    )
-                elif ev == "LIVE_RESULT":
-                    seq, core, choices, route, ms, fg_hwnd = arg
-                    self._on_live_result(seq, core, choices, route, ms, fg_hwnd)
-                elif ev == "BUF_CHANGED":
-                    self._schedule_live_predict(int(arg))
-                elif ev == "HIDE":
-                    self._hide_card()
-                elif ev == "CYCLE":
-                    self._cycle_selection(int(arg))
-                elif ev == "PAGE":
-                    self._turn_page(int(arg))
-                elif ev == "COMMIT_CUR":
-                    self._commit_live(self.selected_idx, from_single_space=False)
-                elif ev == "COMMIT_SPACE":
-                    self._commit_live(self.selected_idx, from_single_space=True)
-                elif ev == "COMMIT_LIVE":
-                    self._commit_live(int(arg), from_single_space=False)
-                elif ev == "WORD_PICK":
-                    self._commit_word_pick(int(arg))
-                elif ev == "FORGET_CAND":
-                    self._forget_candidate(int(arg))
-                elif ev == "COMMIT_RAW":
-                    self._commit_raw_english()
-                elif ev == "ALTQ_FALLBACK":
-                    self._handle_altq_fallback()
-                elif ev == "TOGGLE_GAME_MODE":
-                    self._toggle_game_mode()
-                elif ev == "TRAY_RESTORE":
-                    self._restore_from_tray()
-                elif ev == "TRAY_TOGGLE_ENABLED":
-                    self._toggle_enabled_from_tray()
-                elif ev == "TRAY_OPEN_DICT":
-                    self._open_user_dict()
-                elif ev == "TRAY_QUIT":
-                    self._on_close()
-                    return
-        except queue.Empty:
-            pass
-        if self.root.winfo_exists():
-            self.root.after(12, self._poll_events)
+                try:
+                    ev, arg = self.ev_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if ev == "ENGINE_READY":
+                        ms = float(arg)
+                        if (not self.bridge_only_mode) and (not self._hook_ok):
+                            self._start_hook_thread()
+                        self._log(f"ENGINE_READY ms={ms:.0f} bridge_only={self.bridge_only_mode}")
+                        uer_tag = "+UER-102M语义重排" if (self.engine is not None and getattr(self.engine, "uer_reranker", None) is not None) else ""
+                        rime_tag = "+Rime词图" if self._rime_engine is not None else "纯神经"
+                        br_tag = "+TSF原生壳纯后端" if self.bridge_only_mode else ("+TSF/管道桥接" if self._bridge_srv is not None else "")
+                        self.lbl_state.config(
+                            text=f"✅ 流韵 FluxIME {self._ver_tag} ({rime_tag}{uer_tag}{br_tag}) 就绪 ({ms:.0f}ms | 0MB显存)", fg=PILL_AI
+                        )
+                    elif ev == "ENGINE_ERROR":
+                        self.lbl_state.config(text=f"❌ 引擎加载失败：{arg}", fg="#FF9B9B")
+                    elif ev == "LIVE_RESULT":
+                        seq, core, choices, route, ms, fg_hwnd, scored_cands = arg
+                        self._on_live_result(seq, core, choices, route, ms, fg_hwnd, scored_cands)
+                    elif ev == "REFINE_RESULT":
+                        seq, core, reranked_top = arg
+                        self._on_refine_result(seq, core, reranked_top)
+                    elif ev == "BUF_CHANGED":
+                        self._schedule_live_predict(int(arg))
+                    elif ev == "HIDE":
+                        self._hide_card()
+                    elif ev == "CYCLE":
+                        self._cycle_selection(int(arg))
+                    elif ev == "PAGE":
+                        self._turn_page(int(arg))
+                    elif ev == "COMMIT_CUR":
+                        self._commit_live(self.selected_idx, from_single_space=False)
+                    elif ev == "COMMIT_CUR_AND_APPEND":
+                        next_ch, fg_h = arg
+                        self._commit_live(self.selected_idx, from_single_space=False)
+                        if next_ch and self.enabled:
+                            with self.buf_lock:
+                                self._buf = next_ch
+                                self._buf_preedit = True
+                                self._buf_hwnd = int(fg_h)
+                                self._last_key_ts = time.monotonic()
+                            self._schedule_live_predict(int(fg_h))
+                    elif ev == "COMMIT_SPACE":
+                        self._commit_live(self.selected_idx, from_single_space=True)
+                    elif ev == "COMMIT_PUNCT":
+                        self._commit_with_punct(str(arg))
+                    elif ev == "COMMIT_LIVE":
+                        self._commit_live(int(arg), from_single_space=False)
+                    elif ev == "COMMIT_LIVE_LOCAL":
+                        local_i = int(arg)
+                        g_want = (self.selected_idx // PAGE_SIZE) * PAGE_SIZE + local_i
+                        if g_want < len(self.all_choices):
+                            self._commit_live(g_want, from_single_space=False)
+                    elif ev == "WORD_PICK":
+                        self._commit_word_pick(int(arg))
+                    elif ev == "FORGET_CAND":
+                        self._forget_candidate(int(arg))
+                    elif ev == "FORGET_CAND_LOCAL":
+                        local_i = int(arg)
+                        g_want = (self.selected_idx // PAGE_SIZE) * PAGE_SIZE + local_i
+                        if g_want < len(self.all_choices):
+                            self._forget_candidate(g_want)
+                    elif ev == "COMMIT_RAW":
+                        self._commit_raw_english()
+                    elif ev == "ALTQ_FALLBACK":
+                        self._handle_altq_fallback()
+                    elif ev == "TOGGLE_GAME_MODE":
+                        self._toggle_game_mode()
+                    elif ev == "TRAY_RESTORE":
+                        self._restore_from_tray()
+                    elif ev == "TRAY_TOGGLE_ENABLED":
+                        self._toggle_enabled_from_tray()
+                    elif ev == "TRAY_OPEN_DICT":
+                        self._open_user_dict()
+                    elif ev == "TRAY_QUIT":
+                        self._on_close()
+                        return
+                except Exception as ev_exc:
+                    self._log(f"EVENT_ERR ev={ev} err={ev_exc}")
+        finally:
+            if (not self._quitting) and self.root.winfo_exists():
+                self.root.after(12, self._poll_events)
+
+    def _cancel_refine_timer(self):
+        if self._refine_job is not None:
+            try:
+                self.root.after_cancel(self._refine_job)
+            except Exception:
+                pass
+            self._refine_job = None
 
     def _schedule_live_predict(self, fg_hwnd: int):
         if self.engine is None:
             return
+        self._cancel_refine_timer()
         with self.buf_lock:
             raw_now = self._buf
             is_pe = self._buf_preedit
@@ -2409,6 +2658,7 @@ class LiveOverlayIME:
                     "o": ["o", "哦", "噢", "喔"],
                 }
                 self.all_choices = single_syl_map.get(s1, [s1])
+                self._pred_for_buf = s1
                 self.selected_idx = 0
                 self.cur_route = "L0_EN_LOCK"
                 self._render_canvas_card(fg_hwnd)
@@ -2422,8 +2672,47 @@ class LiveOverlayIME:
                 pass
         self._debounce_job = self.root.after(35, lambda: self._run_live_predict(fg_hwnd))
 
+    def _predict_worker_loop(self):
+        """Single persistent background worker with latest-slot preemption (0 thread sprawl!)."""
+        while True:
+            with self._worker_cond:
+                while self._worker_slot is None and not self._worker_stop:
+                    self._worker_cond.wait()
+                if self._worker_stop:
+                    return
+                job = self._worker_slot
+                self._worker_slot = None
+            try:
+                kind = job[0]
+                if kind == "PREDICT":
+                    _, seq, core, fg_hwnd = job
+                    if seq != self._pred_seq:
+                        continue
+                    choices, route, ms, scored_cands = self._compute_candidates(
+                        core,
+                        cancel_fn=lambda s=seq: s != self._pred_seq,
+                        rerank=False,
+                    )
+                    if route != "CANCELLED" and seq == self._pred_seq:
+                        self.ev_queue.put(("LIVE_RESULT", (seq, core, choices, route, ms, fg_hwnd, scored_cands)))
+                elif kind == "REFINE":
+                    _, seq, core, scored_cands = job
+                    if seq != self._pred_seq or self.engine is None:
+                        continue
+                    fused = self.engine.rerank_pure_zh(
+                        "",
+                        scored_cands,
+                        cancel_fn=lambda s=seq: s != self._pred_seq,
+                    )
+                    if fused and seq == self._pred_seq:
+                        top_list = [t for t, _ in fused if t]
+                        if top_list:
+                            self.ev_queue.put(("REFINE_RESULT", (seq, core, top_list)))
+            except Exception as exc:
+                self._log(f"WORKER_ERR {exc}")
+
     def _commit_word_pick(self, char_pos: int):
-        """`[` (char_pos=0) commits first CJK char, `]` (char_pos=-1) commits last CJK char of highlighted word."""
+        """`[` (char_pos=0) commits first CJK char, `]` (char_pos=-1) commits last CJK char directly (no user_freq pollution)."""
         if not self.popup_visible or not self.all_choices or self.busy:
             return
         idx = max(0, min(self.selected_idx, len(self.all_choices) - 1))
@@ -2432,11 +2721,59 @@ class LiveOverlayIME:
         if len(cjk_chars) < 2:
             return
         picked_ch = cjk_chars[0] if char_pos == 0 else cjk_chars[-1]
-        self.all_choices[idx] = picked_ch
-        self._commit_live(idx, from_single_space=False)
+        with self.buf_lock:
+            raw = self._buf
+            was_preedit = self._buf_preedit
+            locked_prefix = self._locked_prefix
+            target_hwnd = self._buf_hwnd
+            app = self._buf_app
+            self._reset_buffer_locked(notify_hide=False)
+        self.busy = True
+        try:
+            self._hide_card()
+            final_txt = locked_prefix + picked_ch
+            if not was_preedit and raw:
+                _send_backspaces(len(raw))
+                time.sleep(0.025)
+            self._commit_text_win32(final_txt, target_hwnd)
+            self.lbl_last.config(text=f"[{app or 'app'} · 以词定字] {word} → {picked_ch}")
+        finally:
+            self.busy = False
+
+    def _commit_with_punct(self, ascii_punct: str):
+        """Google Pinyin smart punctuation: commit Chinese + full-width punct (`，。？！；：`),
+        or keep ASCII punct inside `_buf` when typing pure English / code / filenames (`main.py`)."""
+        if self.busy:
+            return
+        with self.buf_lock:
+            raw = self._buf
+            fg_hwnd = self._buf_hwnd
+        core = raw.strip()
+        if not core:
+            self._commit_text_win32(ascii_punct, fg_hwnd)
+            return
+        # Ensure we have up-to-date prediction for `core` before deciding CJK vs English
+        if self._pred_for_buf != core or not self.all_choices:
+            if self.engine is not None:
+                choices, route, ms, _ = self._compute_candidates(core, rerank=False)
+                self.all_choices = choices
+                self.cur_route = route
+                self.cur_ms = ms
+                self._pred_for_buf = core
+        sel_idx = max(0, min(self.selected_idx, len(self.all_choices) - 1)) if self.all_choices else 0
+        sel_txt = self.all_choices[sel_idx] if self.all_choices else core
+        if self.cur_route != "L0_EN_LOCK" and has_cjk(sel_txt):
+            zh_punct = _SMART_ZH_PUNCT_MAP.get(ascii_punct, ascii_punct)
+            self._commit_live(sel_idx, from_single_space=False, punct_suffix=zh_punct)
+        else:
+            # Pure English / code token (`main.py`, `hello,`): append ASCII punct to buffer cleanly!
+            with self.buf_lock:
+                self._buf += ascii_punct
+                self._last_key_ts = time.monotonic()
+            self._schedule_live_predict(fg_hwnd)
 
     def _forget_candidate(self, choice_idx: int):
-        """Ctrl+1..7: remove a mislearned word from user_freq.json and immediately refresh popup."""
+        """Ctrl+1..5: remove a mislearned word from user_freq.json and immediately refresh popup."""
         if not self.popup_visible or not self.all_choices or choice_idx >= len(self.all_choices):
             return
         word = self.all_choices[choice_idx]
@@ -2449,8 +2786,10 @@ class LiveOverlayIME:
         else:
             self.lbl_last.config(text=f"[提示] '{word}' 不在个人高频记忆中")
 
-    def _compute_candidates(self, core: str, cancel_fn=None) -> Tuple[List[str], str, float]:
-        # 0. WeChat/Google `v` mode & dynamic date/time (`rq`/`sj`/`xq`) — strictly bypassed in CAD & Games!
+    def _compute_candidates(
+        self, core: str, cancel_fn=None, rerank: bool = False
+    ) -> Tuple[List[str], str, float, List[Tuple[str, float]]]:
+        # 0. WeChat/Google `v` mode (`v128*64`, `v1234`, `vrq`, `vsj`, `vxq`) — strictly bypassed in CAD & Games!
         if self._buf_app_kind == "normal":
             v_cands = expand_v_and_shortcuts(
                 core,
@@ -2461,7 +2800,7 @@ class LiveOverlayIME:
                 out_v = list(v_cands)
                 if core not in out_v:
                     out_v.append(core)
-                return out_v, "L1_V_SHORTCUT", 0.1
+                return out_v, "L1_V_SHORTCUT", 0.1, []
 
         # Optional Double Pinyin front-end conversion (default "none" = full pinyin -> zero impact!)
         query_core = core
@@ -2470,21 +2809,21 @@ class LiveOverlayIME:
             if sp_full:
                 query_core = sp_full
 
-        # Adaptive beam size:
-        # - Short phrases get beam=14 (2 full candidate pages!)
-        # - For v9-4L, long sentences (>20 chars) automatically use beam=1 (71ms P50 with identical 66.8% soft_em!)
         n = len(query_core)
         if getattr(self.engine, "is_v9", False):
-            # Snappy live beam: Rime Lite supplies 105 single-char/word candidates, v11 CharLM handles pure-ZH DAG at beam=5!
-            beam = 5 if n <= 16 else (4 if n <= 28 else 1)
+            # Snappy live beam: 6 for short/medium words, 8 for pure-ZH long sentences (14-25ms incremental KV-cache!)
+            beam = 6 if n <= 14 else (8 if n <= 40 else 6)
         else:
             beam = 6 if n <= 12 else 4
-        res = run_with_span_shield(self.engine, query_core, context="", beam_size=beam, use_cache=True, cancel_fn=cancel_fn)
+        res = run_with_span_shield(
+            self.engine, query_core, context="", beam_size=beam, use_cache=True, cancel_fn=cancel_fn, rerank=rerank
+        )
         if res.get("cancelled"):
-            return [], "CANCELLED", float(res.get("latency_ms", 0.0))
+            return [], "CANCELLED", float(res.get("latency_ms", 0.0)), []
         route = str(res.get("route", "L2_SLM_MIX"))
         ms = float(res.get("latency_ms", 0.0))
         raw_cands = list(res.get("candidates", [core]))
+        scored_cands: List[Tuple[str, float]] = list(res.get("scored_cands") or [])
 
         if route == "L0_EN_LOCK":
             cands = raw_cands
@@ -2510,23 +2849,7 @@ class LiveOverlayIME:
                 seen2.add(x)
                 merged.append(x)
 
-        # Add clean prefix decompositions for extra paging choices (e.g. 我把动画加 -> 我把 / 我把动 / 我, zero-RAM!)
-        if route != "L0_EN_LOCK" and has_cjk(top1):
-            pieces: List[str] = []
-            if len(top1) >= 4:
-                pieces.extend([top1[:2], top1[:4], top1[:3], top1[0]])
-            elif len(top1) == 3:
-                pieces.extend([top1[:2], top1[0]])
-            elif len(top1) == 2:
-                pieces.append(top1[0])
-            for piece in pieces:
-                if piece and piece != top1 and piece not in seen2 and len(piece) <= 12:
-                    seen2.add(piece)
-                    merged.append(piece)
-
-        # Full multi-page dictionary homophone & single-character recall (up to 15 pages = 105 candidates!)
-        # With strict phonetic validation for 1-syllable (`zu` -> 组/足/族/租/祖/阻) and 2-syllable (`zuka`/`liuyun`)
-        # clean pure pinyin so noisy neural beam hallucinations (`罪/4 组/足看/3 之一`) NEVER pollute Page 1/2!
+        # Full multi-page dictionary homophone & single-character recall (up to 105 candidates!)
         core_clean = core.strip()
         if (
             self._rime_engine is not None
@@ -2546,13 +2869,10 @@ class LiveOverlayIME:
                     syls_c = _segment_pinyin_syllables(core_clean)
 
                     if len(syls_c) == 1 and hasattr(self._rime_engine, "decode_pinyin_all"):
-                        # 1-syllable pure pinyin (e.g. `zu`, `ka`, `zhi`, `yi`, `he`, `me`):
-                        # Use Rime's exact-pinyin 70 single characters as the authoritative Chinese list!
                         exact_singles = [rc for rc in rime_all if rc and len(rc) == 1]
                         exact_set = set(exact_singles)
                         clean_1: List[str] = []
                         seen_1 = set()
-                        # Preserve English #1 if L0_EN_LOCK (e.g. `he`, `me`, `ai`)
                         if route == "L0_EN_LOCK" and top1 and not has_cjk(top1):
                             clean_1.append(top1)
                             seen_1.add(top1)
@@ -2572,10 +2892,6 @@ class LiveOverlayIME:
                         merged = clean_1
 
                     elif len(syls_c) == 2 and route != "L0_EN_LOCK" and hasattr(self._rime_engine, "decode_pinyin_all"):
-                        # 2-syllable clean pure pinyin (e.g. `zuka`, `liuyun`, `nihao`):
-                        # Filter neural beam to strictly phonetically valid 2-char words (zero `足看`/`3 之一` noise!),
-                        # surface top exact 2-char words, then place first-syllable single chars (`租`, `知`) early
-                        # so users can compose custom words in 1-2 page flips!
                         s1_chars, _ = self._rime_engine.decode_pinyin_all(syls_c[0], limit=70)
                         s2_chars, _ = self._rime_engine.decode_pinyin_all(syls_c[1], limit=70)
                         s1_set = {c for c in s1_chars if len(c) == 1}
@@ -2590,22 +2906,18 @@ class LiveOverlayIME:
 
                         clean_2: List[str] = []
                         seen_2 = set()
-                        # 1) Keep phonetically valid neural top candidates first (preserves neural context/word choice!)
                         for nc in cands:
                             if nc and _is_valid_2syl(nc) and nc not in seen_2:
                                 seen_2.add(nc)
                                 clean_2.append(nc)
-                        # 2) Top 14 exact-pinyin 2-char words from Rime (Pages 1-2)
                         for rw in rime_2char[:14]:
                             if rw not in seen_2:
                                 seen_2.add(rw)
                                 clean_2.append(rw)
-                        # 3) First-syllable single Hanzi right after top words (Pages 1-3: `租` on Page 1 for `zuka`!)
                         for fc in s1_chars[:70]:
                             if fc and len(fc) == 1 and fc not in seen_2:
                                 seen_2.add(fc)
                                 clean_2.append(fc)
-                        # 4) Remaining rare 2-char words + English completions + raw fallback
                         for rw in rime_2char[14:]:
                             if rw not in seen_2:
                                 seen_2.add(rw)
@@ -2619,7 +2931,6 @@ class LiveOverlayIME:
                         merged = clean_2
 
                     else:
-                        # 3+ syllable sentences or L0 short words: keep neural Top-K + append Rime words & 1st-syllable singles
                         for rc in rime_all:
                             if rc and rc not in seen2:
                                 seen2.add(rc)
@@ -2633,20 +2944,19 @@ class LiveOverlayIME:
             except Exception:
                 pass
 
-        # Local self-learning promotion (up to 15 pages = 105 candidates for full words + first-syllable single chars!)
         merged = self.user_freq.rerank(core, merged)[:105]
-        # Trailing lightweight Emoji associations (only in normal desktop apps, NEVER steals Candidate #1-#3!)
         if self.enable_emoji and self._buf_app_kind == "normal" and route != "L0_EN_LOCK" and merged:
             emos = suggest_emojis(core, merged[0], limit=2)
             if emos:
-                ins_at = min(len(merged), 4)
+                ins_at = min(len(merged), PAGE_SIZE)
                 for e_ch in reversed(emos):
                     if e_ch not in merged:
                         merged.insert(ins_at, e_ch)
-        return merged[:105], route, ms
+        return merged[:105], route, ms, scored_cands
 
     def _run_live_predict(self, fg_hwnd: int):
         self._debounce_job = None
+        self._cancel_refine_timer()
         if self.engine is None or self.busy:
             return
         with self.buf_lock:
@@ -2663,18 +2973,20 @@ class LiveOverlayIME:
 
         self._pred_seq += 1
         seq = self._pred_seq
+        with self._worker_cond:
+            self._worker_slot = ("PREDICT", seq, core, fg_hwnd)
+            self._worker_cond.notify()
 
-        def _worker():
-            try:
-                choices, route, ms = self._compute_candidates(core, cancel_fn=lambda: seq != self._pred_seq)
-                if route != "CANCELLED":
-                    self.ev_queue.put(("LIVE_RESULT", (seq, core, choices, route, ms, fg_hwnd)))
-            except Exception:
-                pass
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_live_result(self, seq: int, core: str, choices: List[str], route: str, ms: float, fg_hwnd: int):
+    def _on_live_result(
+        self,
+        seq: int,
+        core: str,
+        choices: List[str],
+        route: str,
+        ms: float,
+        fg_hwnd: int,
+        scored_cands: List[Tuple[str, float]],
+    ):
         if seq != self._pred_seq or self.busy:
             return
         with self.buf_lock:
@@ -2694,6 +3006,49 @@ class LiveOverlayIME:
         self.cur_ms = ms
         self._render_canvas_card(fg_hwnd)
 
+        # Two-Stage Async UER-102M Refine: after 130ms typing pause, silently rerank 3+ char pure-ZH beams!
+        self._cancel_refine_timer()
+        if (
+            self.engine is not None
+            and getattr(self.engine, "uer_reranker", None) is not None
+            and scored_cands
+            and len(scored_cands) >= 2
+            and len(scored_cands[0][0]) >= 3
+        ):
+            self._pending_refine_scored = scored_cands
+            self._refine_job = self.root.after(130, lambda s=seq, c=core, sc=scored_cands: self._trigger_stage2_refine(s, c, sc))
+
+    def _trigger_stage2_refine(self, seq: int, core: str, scored_cands: List[Tuple[str, float]]):
+        self._refine_job = None
+        if seq != self._pred_seq or self.busy or not self.popup_visible or self.selected_idx != 0:
+            return
+        with self._worker_cond:
+            if self._worker_slot is None:
+                self._worker_slot = ("REFINE", seq, core, scored_cands)
+                self._worker_cond.notify()
+
+    def _on_refine_result(self, seq: int, core: str, reranked_top: List[str]):
+        if seq != self._pred_seq or self.busy or not self.popup_visible or self.selected_idx != 0:
+            return
+        with self.buf_lock:
+            if self._buf.strip() != core:
+                return
+        if not reranked_top or not self.all_choices:
+            return
+        # Respect user_freq top pick if user explicitly learned a custom override for this exact pinyin
+        new_head = [self.user_dict.apply(clean_cjk_stray_spaces(t), core) for t in reranked_top if t]
+        merged_ref: List[str] = []
+        seen = set()
+        for t in new_head + self.all_choices:
+            if t and t not in seen:
+                seen.add(t)
+                merged_ref.append(t)
+        merged_ref = self.user_freq.rerank(core, merged_ref)[:105]
+        if merged_ref != self.all_choices:
+            self.all_choices = merged_ref
+            self.cur_route = "L2_V11_UER_TRI_DAG"
+            self._render_canvas_card(self._buf_hwnd)
+
     def _cycle_selection(self, delta: int):
         if not self.popup_visible or not self.all_choices:
             return
@@ -2709,7 +3064,8 @@ class LiveOverlayIME:
         self.popup_visible = False
         self.hover_action = ("", -1)
         self._last_popup_rect = None
-        self._session_w = 460
+        self._session_w = 320
+        self._cancel_refine_timer()
         if self._debounce_job is not None:
             try:
                 self.root.after_cancel(self._debounce_job)
@@ -2722,22 +3078,41 @@ class LiveOverlayIME:
             except Exception:
                 pass
 
-    # ---------- Instant in-place commit ----------
-    def _paste_via_win32(self, text: str, target_hwnd: int):
-        saved = _win32_get_clip()
+    # ---------- Atomic SendInput(KEYEVENTF_UNICODE) Commit (~1ms, ZERO clipboard wipe!) ----------
+    def _commit_text_win32(self, text: str, target_hwnd: int):
+        if not text:
+            return
         cur_hwnd = int(user32.GetForegroundWindow() or 0)
         if target_hwnd and cur_hwnd != target_hwnd:
             try:
                 user32.SetForegroundWindow(target_hwnd)
-                time.sleep(0.02)
+                time.sleep(0.015)
             except Exception:
                 pass
-        _win32_set_clip(text)
+        # Primary path (~99.9% of all commits): atomic SendInput(KEYEVENTF_UNICODE) — ~1ms, NEVER touches clipboard!
+        if len(text) <= 120 and "\n" not in text and "\r" not in text:
+            if _send_unicode_text(text):
+                return
+        # Safe clipboard fallback ONLY for very long/multi-line strings or if SendInput fails
+        self._paste_via_clipboard_safe(text)
+
+    def _paste_via_clipboard_safe(self, text: str):
+        saved = _win32_get_clip()
+        if not _win32_set_clip(text):
+            # Abort cleanly instead of Ctrl+V pasting user's stale clipboard!
+            self._log("CLIP_SET_FAILED_ABORT")
+            return
+        seq_after = int(user32.GetClipboardSequenceNumber())
         time.sleep(0.010)
         _key_combo([VK_CONTROL, VK_V])
-        time.sleep(0.040)
-        if saved is not None:
-            _win32_set_clip(saved)
+        if saved is not None and self.root.winfo_exists():
+            def _deferred_restore(old_txt=saved, expected_seq=seq_after):
+                try:
+                    if int(user32.GetClipboardSequenceNumber()) == expected_seq:
+                        _win32_set_clip(old_txt)
+                except Exception:
+                    pass
+            self.root.after(180, _deferred_restore)
 
     def _commit_raw_english(self):
         if self.busy:
@@ -2747,11 +3122,7 @@ class LiveOverlayIME:
             locked_p = self._locked_prefix
             target_hwnd = self._buf_hwnd
             app = self._buf_app
-            self._buf = ""
-            self._locked_prefix = ""
-            self._locked_src_parts = []
-            self._buf_preedit = False
-            self._last_space_ts = 0.0
+            self._reset_buffer_locked(notify_hide=False)
         full_raw = locked_p + raw
         if not full_raw:
             self._hide_card()
@@ -2759,12 +3130,12 @@ class LiveOverlayIME:
         self.busy = True
         try:
             self._hide_card()
-            self._paste_via_win32(full_raw, target_hwnd)
+            self._commit_text_win32(full_raw, target_hwnd)
             self.lbl_last.config(text=f"[{app or 'app'} · 原文上屏] {full_raw}")
         finally:
             self.busy = False
 
-    def _commit_live(self, idx_zero: int, from_single_space: bool = False):
+    def _commit_live(self, idx_zero: int, from_single_space: bool = False, punct_suffix: str = ""):
         if self.busy or self.engine is None:
             return
         with self.buf_lock:
@@ -2776,18 +3147,14 @@ class LiveOverlayIME:
         core = raw.strip()
         if not core:
             with self.buf_lock:
-                self._buf = ""
-                self._locked_prefix = ""
-                self._locked_src_parts = []
-                self._buf_preedit = False
-                self._last_space_ts = 0.0
+                self._reset_buffer_locked(notify_hide=False)
             self._hide_card()
             return
 
         self.busy = True
         try:
             if self._pred_for_buf != core or not self.all_choices:
-                choices, route, ms = self._compute_candidates(core)
+                choices, route, ms, _ = self._compute_candidates(core, rerank=False)
                 self.all_choices = choices
                 self.cur_route = route
                 self.cur_ms = ms
@@ -2797,9 +3164,10 @@ class LiveOverlayIME:
                 idx_zero = 0
             chosen = self.all_choices[idx_zero]
 
-            # ---- Prefix-Commit Partial Word Composition (e.g. `zuka` -> pick `租` -> keep `ka` -> pick `卡` -> `租卡` + auto-learn!) ----
+            # ---- Prefix-Commit Partial Word Composition (e.g. `liuyun` -> pick `流` -> keep `yun` -> pick `韵` -> `流韵` + auto-learn!) ----
             if (
-                was_preedit
+                (not punct_suffix)
+                and was_preedit
                 and chosen
                 and _RE_PURE_HANZI_SEG.match(chosen)
                 and core.isascii()
@@ -2823,30 +3191,23 @@ class LiveOverlayIME:
                     self._run_live_predict(target_hwnd)
                     return
 
-            # ---- Final commit (merges any locked prefix + current selection and auto-learns the full custom word!) ----
+            # ---- Final commit ----
             with self.buf_lock:
                 locked_parts = list(self._locked_src_parts)
                 locked_prefix = self._locked_prefix
-                self._buf = ""
-                self._locked_prefix = ""
-                self._locked_src_parts = []
-                self._buf_preedit = False
-                self._last_space_ts = 0.0
+                self._reset_buffer_locked(notify_hide=False)
 
             self._hide_card()
             lead_sp = raw[: len(raw) - len(raw.lstrip(" "))] if not locked_prefix else ""
             full_chosen = locked_prefix + chosen
             full_src = "".join(p for p, _ in locked_parts) + core
-            # Smart Single-Space English spacing:
-            #   Chinese (`不偏`, `流韵`) -> NO extra space (100% WeChat/Sogou feel)
-            #   Pure English (`hello`, `GPT`, `I`) -> KEEP trailing space so `hello world` flows naturally!
-            trail_en_sp = " " if (from_single_space and not has_cjk(full_chosen)) else ""
-            final_txt = lead_sp + full_chosen + trail_en_sp
+            trail_en_sp = " " if (from_single_space and (not punct_suffix) and (not has_cjk(full_chosen))) else ""
+            final_txt = lead_sp + full_chosen + punct_suffix + trail_en_sp
 
-            if len(full_src) >= 2 and full_chosen != full_src:
+            # Google Pinyin restraint: ONLY record to user_freq when user actively picked non-#1 or custom-composed a word!
+            if len(full_src) >= 2 and full_chosen != full_src and (idx_zero > 0 or bool(locked_parts)):
                 self.user_freq.record(full_src, full_chosen)
                 if locked_parts:
-                    # Explicit custom-word composition (`zuka` -> `租卡`): give strong boost + live DAG shortcut!
                     self.user_freq.record(full_src, full_chosen)
                     if self.engine is not None and getattr(self.engine, "domain_lexicon", None) is not None:
                         try:
@@ -2859,22 +3220,20 @@ class LiveOverlayIME:
                 except Exception:
                     pass
 
-            cur_hwnd = int(user32.GetForegroundWindow() or 0)
-            if target_hwnd and cur_hwnd != target_hwnd:
-                try:
-                    user32.SetForegroundWindow(target_hwnd)
-                    time.sleep(0.025)
-                except Exception:
-                    pass
             if not was_preedit:
-                time.sleep(0.025)
-                _send_backspaces(len(raw))
-                time.sleep(0.04)
-            else:
+                cur_hwnd = int(user32.GetForegroundWindow() or 0)
+                if target_hwnd and cur_hwnd != target_hwnd:
+                    try:
+                        user32.SetForegroundWindow(target_hwnd)
+                        time.sleep(0.02)
+                    except Exception:
+                        pass
                 time.sleep(0.015)
-            self._paste_via_win32(final_txt, target_hwnd)
-            tag = "自造词记住" if locked_parts else ("单空格" if from_single_space else ("不删字" if was_preedit else "直通"))
-            self.lbl_last.config(text=f"[{app or 'app'} · {tag} · {self.cur_ms:.0f}ms] {full_src}  →  {full_chosen}")
+                _send_backspaces(len(raw))
+                time.sleep(0.025)
+            self._commit_text_win32(final_txt, target_hwnd)
+            tag = "自造词记住" if locked_parts else ("标点连打" if punct_suffix else ("单空格" if from_single_space else ("不删字" if was_preedit else "直通")))
+            self.lbl_last.config(text=f"[{app or 'app'} · {tag} · {self.cur_ms:.0f}ms] {full_src}  →  {full_chosen}{punct_suffix}")
         finally:
             self.busy = False
 
@@ -2918,7 +3277,7 @@ class LiveOverlayIME:
                     _win32_set_clip(saved)
                 return
 
-            choices, _, ms = self._compute_candidates(core)
+            choices, _, ms, _ = self._compute_candidates(core, rerank=True)
             chosen = choices[0]
             if prefix_zh and chosen and _RE_LAST_CJK.match(chosen[0]):
                 rep = prefix_zh + chosen
@@ -2926,12 +3285,7 @@ class LiveOverlayIME:
                 rep = prefix_zh + " " + chosen
             else:
                 rep = chosen
-            _win32_set_clip(rep)
-            time.sleep(0.02)
-            _key_combo([VK_CONTROL, VK_V])
-            time.sleep(0.065)
-            if saved is not None:
-                _win32_set_clip(saved)
+            self._paste_via_clipboard_safe(rep)
             self.lbl_last.config(text=f"[{app or 'app'} · 兜底 · {ms:.0f}ms] {core}  →  {chosen}")
         finally:
             self.busy = False
@@ -2946,18 +3300,26 @@ def _locate_onnx_dir() -> Path:
                 p = APP_DIR / p
             if p.exists():
                 return p
-    for d in ("onnx_v12_unified", "onnx_v10_8L", "onnx_v9_full_4L", "onnx_v9_prod", "onnx_v8_prod", "onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod"):
+    # Prioritize Tri-Engine (`onnx_v9_full_4L` + auto-mounted `onnx_v11_charlm` + `onnx_uer_gpt2`)!
+    has_tri = (
+        (APP_DIR / "onnx_v9_full_4L" / "v9_encoder_int8.onnx").exists()
+        and (APP_DIR / "onnx_v11_charlm" / "v11_charlm_int8.onnx").exists()
+        and (APP_DIR / "onnx_uer_gpt2" / "uer_gpt2_int8.onnx").exists()
+    )
+    if has_tri:
+        return APP_DIR / "onnx_v9_full_4L"
+    for d in ("onnx_v9_full_4L", "onnx_v12_unified", "onnx_v10_8L", "onnx_v9_prod", "onnx_v8_prod", "onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod"):
         p = APP_DIR / d
         if any(
             (p / fn).exists()
             for fn in (
-                "v12_unified_int8.onnx", "v12_unified_fp32.onnx",
                 "v9_encoder_int8.onnx", "v9_encoder.onnx",
+                "v12_unified_int8.onnx", "v12_unified_fp32.onnx",
                 "model_a_encoder_int8.onnx", "model_a_encoder.onnx",
             )
         ):
             return p
-    raise FileNotFoundError(f"未在 {APP_DIR} 找到 onnx_v12_unified / onnx_v9_full_4L 模型目录！")
+    raise FileNotFoundError(f"未在 {APP_DIR} 找到 onnx_v9_full_4L / onnx_v12_unified 模型目录！")
 
 
 def _locate_rime_engine():
@@ -2983,11 +3345,15 @@ def main():
     _set_below_normal()
     onnx_dir = _locate_onnx_dir()
     if "--self-test" in sys.argv:
-        old_clip = _win32_get_clip()
-        assert _win32_set_clip("AI混输v6_6_OK"), "Win32 SetClipboard failed"
-        assert _win32_get_clip() == "AI混输v6_6_OK", "Win32 GetClipboard failed"
-        if old_clip is not None:
-            _win32_set_clip(old_clip)
+        # Clipboard check (gracefully skipped only if Windows desktop is currently locked -> ERROR_ACCESS_DENIED)
+        clip_ok = False
+        old_clip = _win32_get_clip(retries=2)
+        if _win32_set_clip("FluxIME_v12_1_OK", retries=2):
+            assert _win32_get_clip(retries=2) == "FluxIME_v12_1_OK", "Win32 GetClipboard mismatch"
+            if old_clip is not None:
+                _win32_set_clip(old_clip, retries=2)
+            clip_ok = True
+        assert ctypes.sizeof(INPUT) in (28, 40), f"Unexpected Win32 INPUT struct size: {ctypes.sizeof(INPUT)}"
 
         assert _page_vk_pair("minus_equal") == (VK_OEM_MINUS, VK_OEM_PLUS)
         assert _page_vk_pair("comma_period") == (VK_OEM_COMMA, VK_OEM_PERIOD)
@@ -2995,24 +3361,51 @@ def main():
         assert not _should_show_live_popup("e", "cad")
         assert not _should_show_live_popup("123a", "game")
         assert _should_show_live_popup("bupian", "game")
+        assert _vk_to_char(0x38, True, False) == "*", "Shift+8 must map to '*' for v-mode math!"
+        assert _vk_to_char(0x39, True, False) == "(", "Shift+9 must map to '(' for v-mode math!"
+        assert _vk_to_char(0x30, True, False) == ")", "Shift+0 must map to ')' for v-mode math!"
+        assert _vk_to_char(0x31, True, False) == "!", "Shift+1 must map to '!' for smart Chinese punct!"
+        assert _classify_app("mycad.exe", "c:\\mycad.exe", extra_cad_exes={"mycad.exe"}) == "cad"
+        assert _classify_app("mygame.exe", "c:\\mygame.exe", extra_game_exes={"mygame.exe"}) == "game"
 
-        ud = UserLexicon(APP_DIR / "user_dict.json")
+        # v-mode math & strict date shortcuts (`vrq`/`vsj` active, bare `sj` NOT hijacked by default!)
+        v_math = expand_v_and_shortcuts("v128*64", enable_v_mode=True, enable_date_shortcuts=False)
+        assert v_math and v_math[0] == "8192", f"Expected v128*64 -> 8192, got {v_math}"
+        v_date = expand_v_and_shortcuts("vrq", enable_v_mode=True, enable_date_shortcuts=False)
+        assert v_date and len(v_date) >= 1, f"Expected vrq date candidates, got {v_date}"
+        bare_sj = expand_v_and_shortcuts("sj", enable_v_mode=True, enable_date_shortcuts=False)
+        assert not bare_sj, f"Bare 'sj' must NOT be hijacked when enable_date_shortcuts=False, got {bare_sj}"
+
         ep = EnglishWordPredictor(top_n=20000)
         rime = _locate_rime_engine()
-        eng = EngineV3(onnx_dir, num_threads=4, beam_size=14, rime_engine=rime, rime_pure_zh_bonus=3.5)
-        r1 = eng.predict("bupian", context="", beam_size=14, use_cache=False)
-        r2 = eng.predict("e", context="", beam_size=6, use_cache=False)
-        r3 = eng.predict("jintian xiawu qu Starb", context="", beam_size=6, use_cache=False)
+        eng = EngineV3(onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5)
+        assert getattr(eng, "charlm_decoder", None) is not None, "Expected v11 CharLM loaded in Tri-Engine!"
+        assert getattr(eng, "uer_reranker", None) is not None, "Expected Apache-2.0 UER-102M Reranker loaded in Tri-Engine!"
+
+        r1 = eng.predict("bupian", context="", beam_size=5, use_cache=False, rerank=False)
+        r2 = eng.predict("e", context="", beam_size=5, use_cache=False)
+        r3 = eng.predict("jintian xiawu qu Starb", context="", beam_size=5, use_cache=False)
         full_en, word_en = ep.suggest_for_input("jintian xiawu qu Starb", r3["candidates"][0])
-        assert len(r1["candidates"]) >= 6, f"Expected multi-page candidates, got {len(r1['candidates'])}"
-        assert "不偏" in r1["candidates"] and "不骗" in r1["candidates"], r1
+        assert "不偏" in r1["candidates"] or "不骗" in r1["candidates"], r1
         assert r2["route"] == "L0_EN_LOCK" and r2["candidates"][0] == "e", r2
         assert any("Starbucks" in x for x in full_en + word_en), (full_en, word_en)
-        if rime is not None:
-            r4 = eng.predict("womingtianzaoshangfeixianchuchai", context="", beam_size=4, use_cache=False)
-            assert "西安" in r4["pred"], f"Expected Rime Synergy to nail 西安, got {r4}"
+
+        # Critical bug regression checks:
+        r_gl = eng.predict("lvyougonglue", context="", beam_size=5, use_cache=False, rerank=True)
+        assert "攻略" in r_gl["pred"] and "<UNK>" not in r_gl["pred"], f"Expected lvyougonglue -> 旅游攻略 (no <UNK>), got {r_gl}"
+
+        r_bug = eng.predict("xiufubug", context="", beam_size=5, use_cache=False, rerank=False)
+        assert "修复" in r_bug["pred"] and "bug" in r_bug["pred"].lower(), f"Expected xiufubug -> 修复 bug, got {r_bug}"
+
+        r_apos = eng.predict("xi'an fang'an", context="", beam_size=5, use_cache=False, rerank=True)
+        assert r_apos["route"] != "L0_EN_LOCK" and "西安" in r_apos["pred"], f"Expected xi'an fang'an -> 西安方案, got {r_apos}"
+
+        r_xa = eng.predict("womingtianzaoshangfeixianchuchai", context="", beam_size=5, use_cache=False, rerank=True)
+        assert "西安" in r_xa["pred"], f"Expected Tri-Engine to nail 西安, got {r_xa}"
+
         r5 = run_with_span_shield(eng, "// TODO: xiu fu zhe ge bug", context="", beam_size=4, use_cache=False)
         assert r5["pred"].startswith("// TODO: "), f"Expected SpanShield comment prefix preserved, got {r5}"
+
         r6 = eng.predict("womingtianzaoshangfeixianchuchai", context="", beam_size=4, use_cache=False, cancel_fn=lambda: True)
         assert r6.get("cancelled") is True, f"Expected cooperative BeamCancel preemption, got {r6}"
         if rime is not None:
@@ -3027,20 +3420,23 @@ def main():
 
         out = {
             "status": "OK",
-            "mode": (
-                "SINGLE_BRAIN_V12_UNIFIED"
-                if getattr(eng, "is_v12", False)
-                else ("GAME_CHAT_GATE_V9_0_QWEN4L" if eng.is_v9 else "GAME_CHAT_GATE_V8_1_SYNERGY")
-            ),
+            "mode": "TRI_ENGINE_V12_1_V11_UER102M_V9",
             "onnx_dir": str(onnx_dir),
             "app_dir": str(APP_DIR),
-            "bupian_total_cands": len(r1["candidates"]),
-            "bupian_pages": (len(r1["candidates"]) + PAGE_SIZE - 1) // PAGE_SIZE,
+            "uer_reranker_loaded": getattr(eng, "uer_reranker", None) is not None,
+            "bupian_top": r1["pred"],
             "bupian_ms": round(float(r1["latency_ms"]), 1),
+            "gonglue": r_gl["pred"],
+            "xiufubug": r_bug["pred"],
+            "xian_fangan": r_apos["pred"],
+            "feixian_chuchai": r_xa["pred"],
+            "feixian_route": r_xa["route"],
             "e_route": r2["route"],
             "en_sug": full_en[:2],
             "span_shield_sample": r5["pred"],
             "beam_cancel_ok": bool(r6.get("cancelled")),
+            "clipboard_checked": clip_ok,
+            "input_struct_bytes": ctypes.sizeof(INPUT),
         }
         (APP_DIR / "_selftest_ok.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
         return

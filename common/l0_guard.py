@@ -116,7 +116,7 @@ def is_english_token(tok: str) -> Tuple[bool, bool]:
     clean = tok.strip(".,!?;:\"'()[]{}")
     if not clean:
         return (True, False)
-    if any(ch in clean for ch in ("/", "\\", "@", "_", "=", ">", "<", "$", "~", "'")):
+    if any(ch in clean for ch in ("/", "\\", "@", "_", "=", ">", "<", "$", "~")):
         return (True, True)
     if clean.isdigit():
         return (True, False)
@@ -124,8 +124,13 @@ def is_english_token(tok: str) -> Tuple[bool, bool]:
     if clean.isalpha() and 2 <= len(clean) <= 6 and clean.isupper():
         return (True, True)
     low = clean.lower()
-    # Contractions like let's, don't
-    if "'" in low and low in STRONG_EN_WORDS:
+    # Apostrophe handling: distinguish Chinese pinyin separators (`xi'an`, `fang'an`) from English contractions (`don't`, `let's`)!
+    if "'" in low:
+        if low in STRONG_EN_WORDS:
+            return (True, True)
+        parts_ap = [p for p in low.split("'") if p]
+        if parts_ap and all(p.isalpha() and can_segment_pinyin(p) for p in parts_ap):
+            return (False, False)
         return (True, True)
     # Hyphenated CLI flag or compound word
     if low.startswith("-") and len(low) >= 2:
@@ -137,7 +142,10 @@ def is_english_token(tok: str) -> Tuple[bool, bool]:
     if low in STRONG_EN_WORDS or low in CODE_KEYWORDS:
         return (True, not py_ok)
     if not py_ok:
-        return (True, True)
+        # Require real English word frequency (zf >= 2.2) so spaced Chinese typos (`jintain zhogguo`) or jianpin (`jt wsm bzd`) are NOT locked as English!
+        if zf >= 2.2:
+            return (True, True)
+        return (False, False)
     # Valid pinyin AND valid English word (collision zone like he, can, fan, man, sun, run, ban, pin, die, a, in, on, to, do, no, so, go, me, we)
     if zf >= 4.0:
         return (True, False)
@@ -226,11 +234,13 @@ def check_l0_passthrough(raw_input: str, context: str = "") -> Tuple[bool, str]:
     impossible_py_count = 0
     strong_en_count = 0
     pinyin_only_count = 0
+    checked_tokens = 0
 
     for t in tokens:
         c = t.strip(".,!?;:\"'()[]{}")
         if not c:
             continue
+        checked_tokens += 1
         is_en, imp_py = is_english_token(t)
         if is_en:
             en_count += 1
@@ -242,9 +252,8 @@ def check_l0_passthrough(raw_input: str, context: str = "") -> Tuple[bool, str]:
             if c.isalpha() and can_segment_pinyin(c):
                 pinyin_only_count += 1
 
-    n_valid = max(1, en_count + pinyin_only_count)
-    # All tokens are valid English, zero pinyin-only tokens, AND at least 2 strong/non-pinyin English anchors (or >=1 when context is English)
-    if pinyin_only_count == 0 and en_count == n_valid:
+    # EVERY non-empty token must be valid English (prevents `jt wsm bzd` or `ok zhogguo` from locking as pure_en_sentence!)
+    if checked_tokens > 0 and pinyin_only_count == 0 and en_count == checked_tokens:
         if len(tokens) >= 3 and (impossible_py_count >= 1 or strong_en_count >= 2):
             return (True, "pure_en_sentence")
         if len(tokens) == 2 and impossible_py_count >= 1 and strong_en_count >= 1:

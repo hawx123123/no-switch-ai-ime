@@ -270,59 +270,91 @@ class WindowsTrayIcon:
                 pass
 
     def stop(self):
-        self._stopped = True
-        hwnd = self._hwnd
+        with self._lock:
+            self._stopped = True
+            hwnd = self._hwnd
         if hwnd:
             try:
+                # Close any open TrackPopupMenu before WM_CLOSE so the tray thread exits cleanly (no ghost icon!)
+                user32.PostMessageW(hwnd, 0x001F, 0, 0)  # WM_CANCELMODE
                 user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             except Exception:
                 pass
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.5)
+        if self._added and hwnd:
+            # Fallback icon cleanup if thread timed out
+            try:
+                nid = NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+                nid.hWnd = hwnd
+                nid.uID = 1
+                shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+                self._added = False
+            except Exception:
+                pass
 
     def _pick_icon_path(self) -> Optional[Path]:
-        if self._game_mode and self._icon_game_path and self._icon_game_path.exists():
+        with self._lock:
+            gm = self._game_mode
+            en = self._enabled
+        if gm and self._icon_game_path and self._icon_game_path.exists():
             return self._icon_game_path
-        if (not self._enabled) and self._icon_paused_path and self._icon_paused_path.exists():
+        if (not en) and self._icon_paused_path and self._icon_paused_path.exists():
             return self._icon_paused_path
         return self._icon_normal_path
 
-    def _reload_hicon(self) -> int:
-        if self._hicon_cur and self._hicon_owned:
-            try:
-                user32.DestroyIcon(self._hicon_cur)
-            except Exception:
-                pass
-        h, owned = _load_hicon(self._pick_icon_path())
+    def _reload_hicon(self) -> Tuple[int, int, bool]:
+        """Load new HICON (skipping disk reload if path unchanged). Returns (new_h, old_h_to_destroy, old_owned)."""
+        want_path = self._pick_icon_path()
+        if self._hicon_cur and getattr(self, "_hicon_path_cur", None) == want_path:
+            return (self._hicon_cur, 0, False)
+        old_h, old_owned = self._hicon_cur, self._hicon_owned
+        h, owned = _load_hicon(want_path)
         self._hicon_cur = h
         self._hicon_owned = owned
-        return h
+        self._hicon_path_cur = want_path
+        return (h, old_h, old_owned)
 
     def _make_nid(self, flags: int) -> NOTIFYICONDATAW:
+        with self._lock:
+            tip = self._tooltip
+            hwnd = self._hwnd
         nid = NOTIFYICONDATAW()
         nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
-        nid.hWnd = self._hwnd
+        nid.hWnd = hwnd
         nid.uID = 1
         nid.uFlags = flags
         nid.uCallbackMessage = WM_TRAYICON
         nid.hIcon = self._hicon_cur
-        nid.szTip = self._tooltip
+        nid.szTip = tip
         return nid
 
     def _add_icon(self) -> bool:
-        self._reload_hicon()
+        _, old_h, old_owned = self._reload_hicon()
         nid = self._make_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
         ok = bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
         self._added = ok
+        if old_h and old_owned:
+            try:
+                user32.DestroyIcon(old_h)
+            except Exception:
+                pass
         return ok
 
     def _modify_icon(self):
         with self._lock:
             tip = self._tooltip
-        self._reload_hicon()
+        _, old_h, old_owned = self._reload_hicon()
         nid = self._make_nid(NIF_ICON | NIF_TIP)
         nid.szTip = tip
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        # Destroy old HICON strictly AFTER Shell_NotifyIconW(NIM_MODIFY) swaps to the new handle!
+        if old_h and old_owned:
+            try:
+                user32.DestroyIcon(old_h)
+            except Exception:
+                pass
 
     def _show_balloon_now(self):
         with self._lock:
@@ -415,32 +447,35 @@ class WindowsTrayIcon:
         cls_name = f"FluxIMETrayWnd_{id(self)}"
 
         def _wnd_proc(hwnd, msg, wparam, lparam):
-            if msg == WM_TRAYICON:
-                ev = lparam & 0xFFFF
-                if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
-                    now = time.perf_counter()
-                    if now - self._last_lclick_ts > 0.25:
-                        self._last_lclick_ts = now
-                        self._on_restore()
-                elif ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
-                    self._show_context_menu()
-                return 0
-            if msg == WM_TRAY_UPDATE:
-                self._modify_icon()
-                return 0
-            if msg == WM_TRAY_BALLOON:
-                self._show_balloon_now()
-                return 0
-            if self._wm_taskbar_created and msg == self._wm_taskbar_created:
-                self._add_icon()
-                return 0
-            if msg == WM_CLOSE:
-                self._delete_icon()
-                user32.DestroyWindow(hwnd)
-                return 0
-            if msg == WM_DESTROY:
-                user32.PostQuitMessage(0)
-                return 0
+            try:
+                if msg == WM_TRAYICON:
+                    ev = lparam & 0xFFFF
+                    if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                        now = time.perf_counter()
+                        if now - self._last_lclick_ts > 0.25:
+                            self._last_lclick_ts = now
+                            self._on_restore()
+                    elif ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                        self._show_context_menu()
+                    return 0
+                if msg == WM_TRAY_UPDATE:
+                    self._modify_icon()
+                    return 0
+                if msg == WM_TRAY_BALLOON:
+                    self._show_balloon_now()
+                    return 0
+                if self._wm_taskbar_created and msg == self._wm_taskbar_created:
+                    self._add_icon()
+                    return 0
+                if msg == WM_CLOSE:
+                    self._delete_icon()
+                    user32.DestroyWindow(hwnd)
+                    return 0
+                if msg == WM_DESTROY:
+                    user32.PostQuitMessage(0)
+                    return 0
+            except Exception:
+                pass
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
         self._wndproc_ref = WNDPROC(_wnd_proc)
@@ -456,17 +491,35 @@ class WindowsTrayIcon:
             0, 0, 0, 0,
             None, None, hinst, None,
         )
-        self._hwnd = int(hwnd) if hwnd else 0
-        if self._hwnd:
+        with self._lock:
+            self._hwnd = int(hwnd) if hwnd else 0
+            already_stopped = self._stopped
+        if self._hwnd and not already_stopped:
             self._add_icon()
         self._ready.set()
 
-        if not self._hwnd:
+        if not self._hwnd or already_stopped:
+            if self._hwnd:
+                try:
+                    user32.DestroyWindow(self._hwnd)
+                except Exception:
+                    pass
+            try:
+                user32.UnregisterClassW(cls_name, hinst)
+            except Exception:
+                pass
             return
 
         msg = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            self._delete_icon()
+            try:
+                user32.UnregisterClassW(cls_name, hinst)
+            except Exception:
+                pass
         self._delete_icon()
         self._hwnd = 0

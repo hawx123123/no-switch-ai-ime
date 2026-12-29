@@ -98,6 +98,7 @@ class DomainLexiconManager:
         # Runtime personal entries (from UserFreq / prefix-commit) kept across hot-reloads
         self._runtime: Dict[str, List[Tuple[str, float]]] = {}
         self._loaded_files: List[str] = []
+        self.version: int = 0
         if self.dicts_dir is not None:
             self.reload(force=True)
 
@@ -108,6 +109,10 @@ class DomainLexiconManager:
     @property
     def total_entries(self) -> int:
         return sum(len(v) for v in self._mem.values()) + sum(len(v) for v in self._runtime.values())
+
+    @property
+    def has_entries(self) -> bool:
+        return bool(self._mem) or bool(self._runtime) or bool(self._sql_conns)
 
     def close(self) -> None:
         with self._lock:
@@ -140,14 +145,17 @@ class DomainLexiconManager:
             self._key_lens.add(len(key))
             self._min_len = min(self._min_len, len(key))
             self._max_len = max(self._max_len, len(key))
+            self.version += 1
         return True
 
     def maybe_reload(self) -> None:
         if self.dicts_dir is None:
             return
         now = time.monotonic()
-        if now - self._last_scan_ts < self.reload_interval_s:
-            return
+        with self._lock:
+            if now - self._last_scan_ts < self.reload_interval_s:
+                return
+            self._last_scan_ts = now
         self.reload(force=False)
 
     def _scan_signature(self) -> Tuple[Tuple[str, float, int], ...]:

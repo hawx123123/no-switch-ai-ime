@@ -10,10 +10,11 @@ Pipeline:
 from __future__ import annotations
 import json
 import re
+import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import onnxruntime as ort
@@ -35,6 +36,10 @@ try:
     from infer.v12_unified_decoder import V12UnifiedDecoder
 except Exception:
     V12UnifiedDecoder = None  # type: ignore
+try:
+    from infer.uer_gpt2_reranker import UerGpt2Reranker
+except Exception:
+    UerGpt2Reranker = None  # type: ignore
 
 # Safe zero-false-positive Chinese typing habit normalizer (runs ONLY after L0 guard allows conversion):
 # 1. j/q/x/y + v -> u (e.g. qvan -> quan, xve -> xue, jve -> jue, yvn -> yun): never occurs in English words.
@@ -223,8 +228,8 @@ def _classify_charlm_route(text: str, charlm) -> str:
         return ""
     all_full = _is_full_pinyin_parts(parts, vp)
     if all_full:
-        # 1-syllable inputs (`zu`, `zhi`, `ni`) are better served by Rime 105-char single-char recall + v9
-        if len(parts) == 1 and parts[0] in vp and len(parts[0]) <= 5:
+        # 1-syllable inputs (`zu`, `zhi`, `ni`, `zhuang`, `chuang`, `shuang`) are better served by Rime 105-char recall + v9
+        if len(parts) == 1 and parts[0] in vp:
             return ""
         # Guard against multi-word pure English collision phrases (`he can fan`)
         if len(parts) >= 2 and all(_looks_english_token(p) for p in parts):
@@ -237,10 +242,11 @@ def _classify_charlm_route(text: str, charlm) -> str:
 
     # If user's personal/domain lexicon covers a mixed-word span inside `s` (e.g. `woyongcursorbianjiqi`),
     # let CharLM's Lattice Shortcut DAG try exact+shortcut reachability!
-    if getattr(charlm, "lexicon", None) is not None and charlm.lexicon.total_entries > 0:
+    if getattr(charlm, "lexicon", None) is not None and getattr(charlm.lexicon, "has_entries", False):
         tot_l, test_edges = charlm._build_dag_edges(s, allow_fuzzy=False, use_lexicon=True)
-        if tot_l > 0 and test_edges and any(e[4] is not None for row in test_edges for e in row):
-            return "FULL"
+        has_non_full = any((not is_f) and (fids is None) for row in test_edges for _, _, is_f, _, fids in row)
+        if tot_l > 0 and test_edges and (not has_non_full) and any(e[4] is not None for row in test_edges for e in row):
+            return "LEX_SHORTCUT"
 
     # Glued Chinese+English detection (`xiufubug`, `gaibug`, `kanpdf`, `daexcel`, `woyongpythonxiedaima`)
     # MUST run BEFORE PARTIAL_JP so `xiufubug` (`xiu+fu+bu+g`) is NEVER hijacked as pure-Chinese `修复不过`!
@@ -279,7 +285,10 @@ class EngineV3:
         charlm_decoder=None,
         enable_charlm: bool = True,
         domain_lexicon=None,
+        uer_reranker=None,
+        enable_uer_rerank: bool = True,
     ):
+        self._infer_lock = threading.RLock()
         self.onnx_dir = Path(onnx_dir)
         self.is_v12 = (
             V12UnifiedDecoder is not None
@@ -371,10 +380,28 @@ class EngineV3:
                         self.charlm_decoder = None
                     break
 
+        self.uer_reranker = uer_reranker
+        if self.uer_reranker is None and enable_uer_rerank and UerGpt2Reranker is not None:
+            for cand_uer in (
+                self.onnx_dir.parent / "onnx_uer_gpt2",
+                self.onnx_dir / "onnx_uer_gpt2",
+                Path(__file__).resolve().parents[1] / "onnx_uer_gpt2",
+                Path(__file__).resolve().parents[1] / "raw_cache" / "uer_gpt2_clue",
+            ):
+                if (cand_uer / "uer_gpt2_int8.onnx").exists() and (cand_uer / "vocab.txt").exists():
+                    try:
+                        self.uer_reranker = UerGpt2Reranker(cand_uer, num_threads=num_threads)
+                    except Exception:
+                        self.uer_reranker = None
+                    break
+
         so = ort.SessionOptions()
         so.intra_op_num_threads = num_threads
         so.inter_op_num_threads = 1
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # Use ORT_ENABLE_BASIC + disable CPU arena so FP16-packed weights are NOT unfolded back to FP32 in RAM (-80 MB RSS, 0 ms slowdown!)
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
 
         if self.is_v9:
             enc_path = self.onnx_dir / "v9_encoder_int8.onnx"
@@ -396,9 +423,13 @@ class EngineV3:
             self.dec_layers = int(self.cfg["dec_layers"])
             self.n_heads = int(self.cfg["n_heads"])
             self.head_dim = int(self.cfg["d_model"]) // self.n_heads
-        # Load via bytes so Chinese/Unicode install paths on any Windows PC work 100% reliably
-        self.enc_sess = ort.InferenceSession(enc_path.read_bytes(), sess_options=so, providers=["CPUExecutionProvider"])
-        self.dec_sess = ort.InferenceSession(dec_path.read_bytes(), sess_options=so, providers=["CPUExecutionProvider"])
+        # Prefer zero-copy file path load; fall back to bytes only if Unicode path fails on older ORT
+        try:
+            self.enc_sess = ort.InferenceSession(str(enc_path), sess_options=so, providers=["CPUExecutionProvider"])
+            self.dec_sess = ort.InferenceSession(str(dec_path), sess_options=so, providers=["CPUExecutionProvider"])
+        except Exception:
+            self.enc_sess = ort.InferenceSession(enc_path.read_bytes(), sess_options=so, providers=["CPUExecutionProvider"])
+            self.dec_sess = ort.InferenceSession(dec_path.read_bytes(), sess_options=so, providers=["CPUExecutionProvider"])
 
         # Optional Stage-2 Model B Cased Pretrained Cross-Encoder Reranker
         self.rerank_sess = None
@@ -418,7 +449,29 @@ class EngineV3:
         self.warmup()
 
     def warmup(self) -> None:
-        self.predict("nihao", context="", beam_size=1, use_cache=False)
+        # Warm ALL loaded engines so there is ZERO cold-start spike on the user's first pure-ZH OR mixed sentence!
+        self.predict("nihao", context="", beam_size=1, use_cache=False, rerank=False)
+        if not self.is_v12 and self.enc_sess is not None:
+            self.predict("xiu fu bug", context="", beam_size=1, use_cache=False, rerank=False)
+        if self.uer_reranker is not None:
+            try:
+                self.uer_reranker.score_candidates("", ["你好世界", "你好事件"])
+            except Exception:
+                pass
+
+    def rerank_pure_zh(
+        self,
+        context: str,
+        scored_cands: List[Tuple[str, float]],
+        cancel_fn=None,
+    ) -> Optional[List[Tuple[str, float]]]:
+        """Thread-safe Stage-2 UER-102M fusion reranker for live two-stage desktop refine."""
+        if self.uer_reranker is None or len(scored_cands) < 2:
+            return scored_cands
+        with self._infer_lock:
+            return self.uer_reranker.fuse_v11_candidates(
+                context, scored_cands, top_k=5, margin_skip=6.0, cancel_fn=cancel_fn
+            )
 
     def _score_candidate_with_mem(
         self,
@@ -606,15 +659,42 @@ class EngineV3:
         beam_size: int | None = None,
         use_cache: bool = True,
         cancel_fn=None,
+        rerank: bool = True,
     ) -> Dict[str, object]:
         t0 = time.perf_counter()
         bs = beam_size or self.beam_size
-        cache_key = (context[-120:] if context else "", raw_input, bs)
-        if use_cache and cache_key in self._cache:
-            res = dict(self._cache[cache_key])
-            res["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-            res["cache_hit"] = True
-            return res
+        lex_ver = getattr(self.domain_lexicon, "version", 0) if self.domain_lexicon is not None else 0
+        fuzzy_sig = len(getattr(self.charlm_decoder, "southern_fuzzy", {}) or {}) if self.charlm_decoder is not None else 0
+        cache_key = (context[-160:] if context else "", raw_input, bs, lex_ver, fuzzy_sig, bool(rerank))
+        with self._infer_lock:
+            if use_cache and cache_key in self._cache:
+                self._cache.move_to_end(cache_key)
+                res = dict(self._cache[cache_key])
+                res["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                res["cache_hit"] = True
+                return res
+            return self._predict_unlocked(
+                raw_input=raw_input,
+                context=context,
+                bs=bs,
+                cache_key=cache_key,
+                use_cache=use_cache,
+                cancel_fn=cancel_fn,
+                rerank=rerank,
+                t0=t0,
+            )
+
+    def _predict_unlocked(
+        self,
+        raw_input: str,
+        context: str,
+        bs: int,
+        cache_key: Tuple,
+        use_cache: bool,
+        cancel_fn,
+        rerank: bool,
+        t0: float,
+    ) -> Dict[str, object]:
 
         # 1. L0 Fast Guard (< 1ms)
         locked, reason = check_l0_passthrough(raw_input, context=context)
@@ -716,7 +796,7 @@ class EngineV3:
                     left_cands: List[str] = [""]
                     if left_py:
                         lr, _ = self.charlm_decoder.decode_pinyin_beam(
-                            left_py, context=context, beam_size=max(4, min(bs, 5)), eos_w=0.0, cancel_fn=cancel_fn
+                            left_py, context=context, beam_size=max(4, min(bs, 5)), eos_w=0.0, cancel_fn=cancel_fn, use_incremental=False
                         )
                         if cancel_fn is not None and cancel_fn():
                             return {
@@ -735,7 +815,7 @@ class EngineV3:
                         top_left = left_cands[0]
                         mid_ctx = (context + (top_left + " " if top_left else "") + disp_en + " ")[-188:]
                         rr, _ = self.charlm_decoder.decode_pinyin_beam(
-                            right_py, context=mid_ctx, beam_size=max(4, min(bs, 5)), eos_w=0.0, cancel_fn=cancel_fn
+                            right_py, context=mid_ctx, beam_size=max(4, min(bs, 5)), eos_w=0.0, cancel_fn=cancel_fn, use_incremental=False
                         )
                         if cancel_fn is not None and cancel_fn():
                             return {
@@ -791,7 +871,7 @@ class EngineV3:
                         cur_ctx = (cur_ctx + zh_p)[-188:]
                     else:
                         sub_res, _ = self.charlm_decoder.decode_pinyin_beam(
-                            t_strip, context=cur_ctx, beam_size=max(5, min(bs, 6)), eos_w=0.0, cancel_fn=cancel_fn
+                            t_strip, context=cur_ctx, beam_size=max(5, min(bs, 6)), eos_w=0.0, cancel_fn=cancel_fn, use_incremental=False
                         )
                         if cancel_fn is not None and cancel_fn():
                             cancelled_mid = True
@@ -799,6 +879,14 @@ class EngineV3:
                         if not sub_res:
                             out_pieces = []
                             break
+                        if rerank and self.uer_reranker is not None and len(sub_res) >= 2 and len(sub_res[0][0]) >= 3:
+                            fused_sub = self.uer_reranker.fuse_v11_candidates(
+                                cur_ctx, sub_res, top_k=5, margin_skip=6.0, cancel_fn=cancel_fn
+                            )
+                            if fused_sub is None:
+                                cancelled_mid = True
+                                break
+                            sub_res = fused_sub
                         top_cl = sub_res[0][0]
                         out_pieces.append(top_cl)
                         cur_ctx = (cur_ctx + top_cl)[-188:]
@@ -829,7 +917,7 @@ class EngineV3:
                         self._put_cache(cache_key, res)
                     return res
             elif clm_kind:
-                clm_beam = max(5, min(bs, 6)) if clm_kind in ("FULL", "FUZZY") else max(6, min(bs, 8))
+                clm_beam = max(5, min(bs, 10)) if clm_kind in ("FULL", "FUZZY", "LEX_SHORTCUT") else max(6, min(bs, 8))
                 clm_res, _ = self.charlm_decoder.decode_pinyin_beam(
                     norm_in,
                     context=context,
@@ -849,6 +937,32 @@ class EngineV3:
                         "cancelled": True,
                     }
                 if clm_res:
+                    used_uer = False
+                    # Tri-Engine Stage-2 UER-102M Rerank (skip on LEX_SHORTCUT so custom domain words stay #1!)
+                    if (
+                        rerank
+                        and self.uer_reranker is not None
+                        and clm_kind in ("FULL", "FUZZY")
+                        and len(clm_res) >= 2
+                        and len(clm_res[0][0]) >= 3
+                    ):
+                        fused_res = self.uer_reranker.fuse_v11_candidates(
+                            context, clm_res, top_k=5, margin_skip=6.0, cancel_fn=cancel_fn
+                        )
+                        if fused_res is None:
+                            return {
+                                "pred": raw_input,
+                                "candidates": [raw_input],
+                                "route": "CANCELLED",
+                                "reason": "preempted_by_newer_keystroke",
+                                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                "cache_hit": False,
+                                "cancelled": True,
+                            }
+                        if fused_res is not clm_res:
+                            used_uer = True
+                        clm_res = fused_res
+
                     cands_out: List[str] = [t for t, _ in clm_res if t]
                     for js in jp_secondary:
                         if js and js not in cands_out:
@@ -856,15 +970,20 @@ class EngineV3:
                     if raw_input not in cands_out:
                         cands_out.append(raw_input)
                     route_tag = (
-                        "L2_V11_CHARLM_DAG"
-                        if clm_kind == "FULL"
-                        else ("L2_V11_CHARLM_FUZZY" if clm_kind == "FUZZY" else "L2_V11_CHARLM_PARTIAL_JP")
+                        "L2_V11_UER_TRI_DAG"
+                        if used_uer
+                        else (
+                            "L2_V11_CHARLM_DAG"
+                            if clm_kind in ("FULL", "LEX_SHORTCUT")
+                            else ("L2_V11_CHARLM_FUZZY" if clm_kind == "FUZZY" else "L2_V11_CHARLM_PARTIAL_JP")
+                        )
                     )
                     res = {
                         "pred": cands_out[0],
                         "candidates": cands_out,
+                        "scored_cands": list(clm_res[:6]) if clm_kind in ("FULL", "FUZZY") else [],
                         "route": route_tag,
-                        "reason": f"v11_charlm_{clm_kind.lower()}",
+                        "reason": f"v11_charlm_{clm_kind.lower()}{'_uer' if used_uer else ''}",
                         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                         "cache_hit": False,
                     }
