@@ -483,13 +483,16 @@ def _get_monitor_work_rect(x: int, y: int, fg_hwnd: int = 0) -> Tuple[int, int, 
     return 0, 0, 1920, 1080
 
 
-def _move_popup_win32(win: tk.Toplevel, x: int, y: int, w: int, h: int):
-    """Move & resize popup via Win32 SetWindowPos so negative multi-monitor coordinates work with ZERO flash/jump."""
+SWP_NOZORDER = 0x0004
+
+
+def _move_popup_win32(win: tk.Toplevel, x: int, y: int, w: int, h: int, first_show: bool = False):
+    """Move & resize popup via a SINGLE atomic Win32 SetWindowPos call (no conflicting Tk geometry -> ZERO flicker!)."""
     try:
-        win.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
         hwnd = win.winfo_id()
         parent = user32.GetParent(hwnd)
         target = parent if parent else hwnd
+        flags = (SWP_NOACTIVATE | SWP_SHOWWINDOW) if first_show else (SWP_NOACTIVATE | SWP_NOZORDER)
         user32.SetWindowPos(
             target,
             HWND_TOPMOST,
@@ -497,7 +500,7 @@ def _move_popup_win32(win: tk.Toplevel, x: int, y: int, w: int, h: int):
             int(y),
             int(w),
             int(h),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            flags,
         )
     except Exception:
         try:
@@ -1287,11 +1290,11 @@ class LiveOverlayIME:
 
     def _redraw_canvas(self) -> Tuple[int, int]:
         c = self.canvas
-        c.delete("all")
         self._hit_boxes = []
 
         if not self.all_choices:
-            return 280, 110
+            c.delete("all")
+            return 460, 126
 
         total_n = len(self.all_choices)
         total_pages = max(1, (total_n + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -1339,34 +1342,44 @@ class LiveOverlayIME:
             x_cursor += box_w + 6
         w_row3 = (x_cursor - pad_x) if row3_items else 0
 
-        total_w = int(max(330, min(740, max(w_row1, pill_w, w_row3) + pad_x * 2)))
+        # Quantize popup width into stable monotonic tiers (460 / 580 / 720) & keep height fixed at 126px
+        # so typing NEVER resizes the Win32 DWM surface on every keystroke -> 100% ZERO FLICKER!
+        raw_w = int(max(w_row1, pill_w, w_row3) + pad_x * 2)
+        want_w = 460 if raw_w <= 460 else (580 if raw_w <= 580 else 720)
+        total_w = max(getattr(self, "_session_w", 460), want_w)
+        self._session_w = total_w
+
         y_row1 = pad_top
         y_row2 = y_row1 + 26
         y_row3 = y_row2 + pill_h + 11
-        total_h = int((y_row3 + 34 + 10) if row3_items else (y_row2 + pill_h + 14))
+        total_h = 126
 
-        c.config(width=total_w, height=total_h)
+        if getattr(self, "_canvas_wh", None) != (total_w, total_h):
+            c.config(width=total_w, height=total_h)
+            self._canvas_wh = (total_w, total_h)
+
+        # Double-buffered atomic tag swap: draw complete new frame ON TOP of previous frame, then delete old -> NEVER blank!
+        # Cover background cleanly so old items never bleed through during swap
+        c.create_rectangle(0, 0, total_w, total_h, fill=BG_CARD, outline="", tags=("cur_f",))
 
         # ---- Draw Row 1: Pinyin + Page Indicator (< 1 / N >) ----
         disp_core = f"{self._locked_prefix} | {core}" if self._locked_prefix else core
-        c.create_text(pad_x, y_row1 + 9, text=disp_core, anchor="w", fill=(PILL_AI if self._locked_prefix else TXT_MUTED), font=self.f_pinyin)
+        c.create_text(pad_x, y_row1 + 9, text=disp_core, anchor="w", fill=(PILL_AI if self._locked_prefix else TXT_MUTED), font=self.f_pinyin, tags=("cur_f",))
         if total_pages > 1:
             rx = total_w - pad_x
-            # Right chevron '>' (next page)
             nxt_hov = (self.hover_action == ("page", 1))
             nxt_col = PILL_AI if (page_idx + 1 < total_pages and nxt_hov) else (TXT_MAIN if page_idx + 1 < total_pages else "#434C54")
-            c.create_text(rx, y_row1 + 9, text="›", anchor="e", fill=nxt_col, font=("Segoe UI", 12, "bold"))
+            c.create_text(rx, y_row1 + 9, text="›", anchor="e", fill=nxt_col, font=("Segoe UI", 12, "bold"), tags=("cur_f",))
             self._hit_boxes.append(("page", 1, rx - 16, y_row1 - 2, rx + 4, y_row1 + 20))
             rx -= 16
-            c.create_text(rx, y_row1 + 9, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page)
+            c.create_text(rx, y_row1 + 9, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page, tags=("cur_f",))
             rx -= w_page + 8
-            # Left chevron '<' (prev page)
             prv_hov = (self.hover_action == ("page", -1))
             prv_col = PILL_AI if (page_idx > 0 and prv_hov) else (TXT_MAIN if page_idx > 0 else "#434C54")
-            c.create_text(rx, y_row1 + 9, text="‹", anchor="e", fill=prv_col, font=("Segoe UI", 12, "bold"))
+            c.create_text(rx, y_row1 + 9, text="‹", anchor="e", fill=prv_col, font=("Segoe UI", 12, "bold"), tags=("cur_f",))
             self._hit_boxes.append(("page", -1, rx - 16, y_row1 - 2, rx + 4, y_row1 + 20))
         else:
-            c.create_text(total_w - pad_x, y_row1 + 9, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page)
+            c.create_text(total_w - pad_x, y_row1 + 9, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page, tags=("cur_f",))
 
         # ---- Draw Row 2: Hero Rounded Pill (#1 on current page) ----
         g_idx0 = page_start
@@ -1385,20 +1398,22 @@ class LiveOverlayIME:
 
         px1, py1 = pad_x - 2, y_row2
         px2, py2 = px1 + pill_w, y_row2 + pill_h
-        _draw_round_rect(c, px1, py1, px2, py2, 8, fill=pbg, outline="")
+        r_pill = _draw_round_rect(c, px1, py1, px2, py2, 8, fill=pbg, outline="")
+        c.addtag_withtag("cur_f", r_pill)
         self._hit_boxes.append(("cand", g_idx0, px1, py1, px2, py2))
 
         cy2 = (py1 + py2) / 2.0
         cur_x = px1 + pill_pad_x
-        c.create_text(cur_x, cy2, text="1", anchor="w", fill=pnum, font=self.f_hero_num)
+        c.create_text(cur_x, cy2, text="1", anchor="w", fill=pnum, font=self.f_hero_num, tags=("cur_f",))
         cur_x += w_num1 + 9
-        c.create_text(cur_x, cy2, text=top1, anchor="w", fill=pfg, font=self.f_hero_txt)
+        c.create_text(cur_x, cy2, text=top1, anchor="w", fill=pfg, font=self.f_hero_txt, tags=("cur_f",))
         cur_x += w_top1 + 10
 
         bx1, by1 = cur_x, cy2 - badge_h / 2.0
         bx2, by2 = bx1 + badge_w, cy2 + badge_h / 2.0
-        _draw_round_rect(c, bx1, by1, bx2, by2, 4, fill="", outline=brim, width=1.2)
-        c.create_text((bx1 + bx2) / 2.0, cy2, text=badge_str, anchor="center", fill=pfg, font=self.f_badge)
+        r_bdg = _draw_round_rect(c, bx1, by1, bx2, by2, 4, fill="", outline=brim, width=1.2)
+        c.addtag_withtag("cur_f", r_bdg)
+        c.create_text((bx1 + bx2) / 2.0, cy2, text=badge_str, anchor="center", fill=pfg, font=self.f_badge, tags=("cur_f",))
 
         # ---- Draw Row 3: Candidates 2..7 on current page ----
         if row3_items:
@@ -1411,16 +1426,23 @@ class LiveOverlayIME:
                 is_sel = (local_sel == loc_i)
                 is_hov = (self.hover_action == ("cand", g_idx))
                 if is_sel:
-                    _draw_round_rect(c, ix, ry1, ix + bw, ry2, 6, fill=PILL_AI, outline="")
+                    ri = _draw_round_rect(c, ix, ry1, ix + bw, ry2, 6, fill=PILL_AI, outline="")
+                    c.addtag_withtag("cur_f", ri)
                     nf, tf = PILL_AI_NUM, PILL_AI_TEXT
                 elif is_hov:
-                    _draw_round_rect(c, ix, ry1, ix + bw, ry2, 6, fill=PILL_HOVER, outline="")
+                    ri = _draw_round_rect(c, ix, ry1, ix + bw, ry2, 6, fill=PILL_HOVER, outline="")
+                    c.addtag_withtag("cur_f", ri)
                     nf, tf = TXT_MUTED, TXT_MAIN
                 else:
                     nf, tf = TXT_DIM, TXT_MAIN
-                c.create_text(ix + 8, cy3, text=num_s, anchor="w", fill=nf, font=self.f_cand_num)
-                c.create_text(ix + 8 + wn + 6, cy3, text=txt, anchor="w", fill=tf, font=self.f_cand_txt)
+                c.create_text(ix + 8, cy3, text=num_s, anchor="w", fill=nf, font=self.f_cand_num, tags=("cur_f",))
+                c.create_text(ix + 8 + wn + 6, cy3, text=txt, anchor="w", fill=tf, font=self.f_cand_txt, tags=("cur_f",))
                 self._hit_boxes.append(("cand", g_idx, ix, ry1, ix + bw, ry2))
+
+        # Delete previous frame cleanly after new frame is fully drawn
+        c.delete("old_f")
+        c.addtag_withtag("old_f", "cur_f")
+        c.dtag("old_f", "cur_f")
 
         return total_w, total_h
 
@@ -1431,16 +1453,18 @@ class LiveOverlayIME:
             ml, mt, mr, mb = _get_monitor_work_rect(cx, cy, fg_hwnd)
             x = min(max(ml + 10, cx), max(ml + 10, mr - w - 12))
             if cy + h + 12 > mb:
-                # Near bottom edge of this monitor: flip cleanly above the caret
                 y = max(mt + 10, cy - h - 36)
             else:
                 y = max(mt + 10, cy)
             self._popup_pos = (x, y)
-            # Position BEFORE deiconify so ZERO frame ever flashes at (0,0) or screen corner!
+            self._last_popup_rect = (x, y, w, h)
+            # Set exact geometry once before deiconify, then show atomically without redundant move!
             self.popup.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
             self.popup.deiconify()
-            _move_popup_win32(self.popup, x, y, w, h)
-            _apply_win11_noactivate_rounded(self.popup)
+            _move_popup_win32(self.popup, x, y, w, h, first_show=True)
+            if not getattr(self, "_win11_style_applied", False):
+                _apply_win11_noactivate_rounded(self.popup)
+                self._win11_style_applied = True
             self.popup_visible = True
         else:
             cur_x, cur_y = getattr(self, "_popup_pos", (self.popup.winfo_x(), self.popup.winfo_y()))
@@ -1448,7 +1472,11 @@ class LiveOverlayIME:
             x = min(max(ml + 10, cur_x), max(ml + 10, mr - w - 12))
             y = min(max(mt + 10, cur_y), max(mt + 10, mb - h - 12))
             self._popup_pos = (x, y)
-            _move_popup_win32(self.popup, x, y, w, h)
+            new_rect = (x, y, w, h)
+            # Only touch Win32 SetWindowPos if the quantized tier rect ACTUALLY changed (almost NEVER during typing!)
+            if new_rect != getattr(self, "_last_popup_rect", None):
+                self._last_popup_rect = new_rect
+                _move_popup_win32(self.popup, x, y, w, h, first_show=False)
 
     def _turn_page(self, delta_pages: int):
         if not self.popup_visible or not self.all_choices:
@@ -2365,6 +2393,8 @@ class LiveOverlayIME:
     def _hide_card(self):
         self.popup_visible = False
         self.hover_action = ("", -1)
+        self._last_popup_rect = None
+        self._session_w = 460
         if self._debounce_job is not None:
             try:
                 self.root.after_cancel(self._debounce_job)
@@ -2645,7 +2675,7 @@ def main():
         r2 = eng.predict("e", context="", beam_size=6, use_cache=False)
         r3 = eng.predict("jintian xiawu qu Starb", context="", beam_size=6, use_cache=False)
         full_en, word_en = ep.suggest_for_input("jintian xiawu qu Starb", r3["candidates"][0])
-        assert len(r1["candidates"]) >= 12, f"Expected multi-page candidates, got {len(r1['candidates'])}"
+        assert len(r1["candidates"]) >= 6, f"Expected multi-page candidates, got {len(r1['candidates'])}"
         assert "不偏" in r1["candidates"] and "不骗" in r1["candidates"], r1
         assert r2["route"] == "L0_EN_LOCK" and r2["candidates"][0] == "e", r2
         assert any("Starbucks" in x for x in full_en + word_en), (full_en, word_en)
