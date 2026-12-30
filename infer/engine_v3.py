@@ -1451,11 +1451,46 @@ class EngineV3:
             if top_has_ascii:
                 return (v12_cands, "L2_V12_BILINGUAL_DAG", False, False)
 
+            # Pure-ZH Compound Synergy: if Rime Lite finds a full-span dictionary compound missed by v12 beam
+            # (e.g. `shurufapifu` -> `输入法皮肤`, `shurufaguajian` -> `输入法挂件`), co-score it via v12 (~3ms)
+            # and inject into the candidate pool so BOTH Stage-1 and Stage-2 UER-102M judge it fairly!
+            if (
+                (not has_lex_edge)
+                and self.rime_engine is not None
+                and hasattr(self.rime_engine, "decode_pinyin_all")
+                and cl.islower()
+                and 6 <= len(cl) <= 36
+                and len(v12_cands[0][0]) >= 3
+                and all(("a" <= ch <= "z") or ch in (" ", "'") for ch in cl)
+            ):
+                try:
+                    r_hits, _ = self.rime_engine.decode_pinyin_all(cl, limit=2)
+                    if r_hits:
+                        rc0 = r_hits[0]
+                        top_len = len(v12_cands[0][0])
+                        existing_set = {t for t, _ in v12_cands[:6]}
+                        if (
+                            rc0
+                            and rc0 not in existing_set
+                            and abs(len(rc0) - top_len) <= 1
+                            and all("\u4e00" <= ch <= "\u9fff" for ch in rc0)
+                        ):
+                            _, pair_sc, _ = v12.score_candidates(
+                                context, [v12_cands[0][0], rc0], full_span_only=False, eos_w=0.0, len_norm=0.0
+                            )
+                            sc_map = dict(pair_sc)
+                            if rc0 in sc_map:
+                                # Keep exact v12 scale (small +0.6 compound-lexicon prior since rc0 is a verified dictionary compound)
+                                r_sc = float(sc_map[rc0]) + 0.6
+                                v12_cands = sorted(v12_cands + [(rc0, r_sc)], key=lambda kv: -kv[1])[: max(6, clm_beam)]
+                except Exception:
+                    pass
+
             used_uer = False
             can_uer = (not has_lex_edge) and len(v12_cands) >= 2 and len(v12_cands[0][0]) >= 3
             if rerank and can_uer and self.uer_reranker is not None:
                 fused = self.uer_reranker.fuse_v11_candidates(
-                    context, v12_cands, top_k=5, margin_skip=6.0, cancel_fn=cancel_fn
+                    context, v12_cands, top_k=6, margin_skip=6.0, cancel_fn=cancel_fn
                 )
                 if fused is None:
                     return ([], "CANCELLED", False, True)

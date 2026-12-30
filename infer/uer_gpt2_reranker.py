@@ -233,8 +233,10 @@ class UerGpt2Reranker:
         if any(self.unk_id in self.encode(c) for c in cands[:2]):
             return v11_scored
 
-        lens = {len(c) for c in cands}
-        gamma = 0.7 if v11_len_normed else (0.0 if len(lens) == 1 else 0.7)
+        # Use gamma=0.7 ONLY when caller passed already length-normalized scores (e.g. Track B candidate lists).
+        # For live DAG beams decoding the SAME pinyin string, exact joint log-prob (gamma=0.0) prevents spurious
+        # extra-syllable splits (`shurufaguajian` -> 6-char `输入法挂机安`) from beating real 5-char `输入法挂件`!
+        gamma = 0.7 if v11_len_normed else 0.0
         su = self.score_candidates(context, cands, len_norm=gamma, cancel_fn=cancel_fn)
         if su is None:
             return None

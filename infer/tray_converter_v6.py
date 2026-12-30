@@ -3539,6 +3539,8 @@ def main():
             ("gonglue", "攻略"),
             ("diannao", "电脑"),
             ("zuka", "租卡"),
+            ("shurufaguajian", "输入法挂件"),
+            ("shurufapifu", "输入法皮肤"),
         ):
             _, _bcands, _ = _br.predict_candidates(_py_q)
             assert _bcands and _bcands[0] == _exp_top1, f"Expected {_py_q} -> #1 {_exp_top1}, got {_bcands[:5]}"
