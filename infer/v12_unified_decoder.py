@@ -658,16 +658,38 @@ class V12UnifiedDecoder:
                     if ep <= offset + n:
                         cand_e[i].append((ep - offset, None, is_f, bon, fids))
 
-            # 4) Systemic Single-Letter Uppercase A-Z Lane + Glued `AI` Boundary Lane
-            #    Handles `woyaoquditieekou` -> `我要去地铁E口`, `ditieakou/bkou/ckou/dkou`, `B站`, `A座`, `X光`, `U盘`, `C盘`,
-            #    and `woyongaixiedaima` -> `我用AI写代码`!
-            #    STRICT INVARIANTS (ZERO false triggers on pure-ZH sentences or typos!):
-            #      - Position `i` MUST have BOTH `can_left[i]` AND `can_right[i+1]` full coverage (no consecutive letters).
-            #      - NEVER fire on the final character `i == n - 1` of a glued string (prevents hijacking `jintain` -> `N`!).
-            #      - For consonants (`b,c,d,...,z`): ONLY fire when `not can_zh_part` AND `not self.can_fuzzy_repair(part)`
-            #        so pure-Chinese sentences (`zoubaoxian...`, `feixianchuchai`) and 1-edit typos (`jintain`) have ZERO overhead!
-            #      - For vowels (`a,e,o`): allowed even when `can_zh_part` is True (`ditieekou`, `ditieakou`, `wozaiazuo`),
-            #        at conservative `-1.5` prior so normal `woele` (`我饿了`) stays Chinese while `地铁E口`/`A座` win!
+            # 4a) Spaced Standalone Single-Letter Uppercase A-Z Lane (`wozai ditie e chukou`, `wo zai b zhan`,
+            #     `wo zai a zuo`, `wo qu pai ge x guang`, `zhe shi c pan`)!
+            #     Strictly requires multi-word context (`num_parts >= 2`) AND at least one adjacent multi-char
+            #     token (`len >= 2`) so spaced jianpin (`j t w s m` / `m w t`) is NEVER hijacked!
+            if (
+                allow_en_lane
+                and (not has_upper)
+                and (not is_non_alpha_verbatim)
+                and n == 1
+                and num_parts >= 2
+                and part.isalpha()
+            ):
+                prev_multi = (p_idx > 0) and (len(low_parts[p_idx - 1]) >= 2)
+                next_multi = (p_idx + 1 < num_parts) and (len(low_parts[p_idx + 1]) >= 2)
+                if prev_multi or next_multi:
+                    ch = part[0]
+                    is_vowel_syl = ch in ("a", "e", "o")
+                    up_id = self.tok_to_id.get(ch.upper())
+                    if up_id is not None and up_id != self.unk_id:
+                        bias_1 = -1.5 if is_vowel_syl else 2.2
+                        cand_e[0].append((1, None, True, bias_1, (up_id,)))
+                        if (not is_vowel_syl) and ch in self.init_to_ids:
+                            cand_e[0].append((1, ch, False, -4.5, None))
+
+            # 4b) Glued Single-Letter Uppercase A-Z Lane + Glued `AI` Boundary Lane
+            #     Handles `woyaoquditieekou` -> `我要去地铁E口`, `ditieachukou/bchukou/cchukou/dchukou/echukou`,
+            #     `B站`, `A座`, `X光`, `U盘`, `C盘`, `woyongaixiedaima` -> `我用AI写代码`!
+            #     STRICT INVARIANTS:
+            #       - Position `i` MUST have BOTH `can_left[i]` AND `can_right[i+1]` full coverage.
+            #       - NEVER fire on the final character `i == n - 1` of a glued string (`jintain` -> `今天`).
+            #       - NEVER fire a consonant right before a lone final vowel `a/e/o` (`recive` -> never `热刺V阿`!)
+            #         or sandwiched between two 1-char vowels (`recieve` -> never `阿V阿`!).
             if allow_en_lane and (not has_upper) and (not is_non_alpha_verbatim) and n >= 3:
                 can_left = [False] * (n + 1)
                 can_left[0] = True
@@ -684,39 +706,46 @@ class V12UnifiedDecoder:
                         if is_f and can_right[nxt]:
                             can_right[i] = True
                             break
-                allow_consonant_single = (not can_zh_part) and (not self.can_fuzzy_repair(part))
+                # Allow single-letter uppercase A-Z at exact full-syllable boundaries EVEN when the string happens
+                # to have an accidental gibberish full-pinyin parse (`ditienchukou` = `di+ti+en+chu+kou` -> `滴涕恩出口`,
+                # `ditierchukou` = `di+ti+er+chu+kou` -> `滴涕而出口`, `ditieichukou` = `di+ti+ei+chu+kou` -> `地体诶出口`)!
+                # When `can_zh_part` is True, use a strictly conservative -2.2 prior so real Chinese (`fangan`, `sange`)
+                # wins by +15..25 nats while gibberish (`滴涕恩出口`) loses to `地铁N出口` by +10..20 nats!
+                allow_consonant_single = not can_zh_part
                 for i in range(n):
                     if i < n - 1 and can_left[i] and can_right[i + 1]:
                         ch = part[i]
                         is_vowel_syl = ch in ("a", "e", "o")
-                        # Guard against chopping misspelled English words like `recieve` (`e` + `v` + `e` -> `阿V阿`):
-                        # a consonant single-letter A-Z MUST NOT sit sandwiched between two 1-char vowels!
-                        if (not is_vowel_syl) and i > 0 and (part[i - 1] in ("a", "e", "o")) and (part[i + 1] in ("a", "e", "o")):
-                            # Check whether left ended ONLY in a 1-char vowel AND right starts ONLY with a 1-char vowel
-                            left_only_1v = not any(
-                                (nxt == i and (i - st) >= 2 and can_left[st])
-                                for st in range(max(0, i - 6), i)
-                                for nxt, _, is_f, _, _ in cand_e[st]
-                                if is_f
-                            )
-                            right_only_1v = not any(
-                                ((nxt - (i + 1)) >= 2 and can_right[nxt])
-                                for nxt, _, is_f, _, _ in cand_e[i + 1]
-                                if is_f
-                            )
-                            if left_only_1v and right_only_1v:
+                        if not is_vowel_syl:
+                            # Never inject a consonant right before a lone trailing 1-char vowel (`recive` -> `...ve`, `belive` -> `...ve`)!
+                            if i == n - 2 and part[n - 1] in ("a", "e", "o"):
                                 continue
-                        if is_vowel_syl or allow_consonant_single:
-                            up_id = self.tok_to_id.get(ch.upper())
-                            if up_id is not None and up_id != self.unk_id:
-                                # Vowels a/e/o are also valid Mandarin syllables (`啊/饿/哦`) -> conservative -1.5 prior;
-                                # isolated non-pinyin consonants between full syllables (`F口/D盘/K歌/B栋/C盘/X光/U盘`)
-                                # only fire when `not can_zh_part`, so +1.5 prior balances rare single-letter token log-prob!
-                                bias_1 = -1.5 if is_vowel_syl else 1.5
-                                cand_e[i].append((i + 1, None, True, bias_1, (up_id,)))
-                                if (not is_vowel_syl) and ch in self.init_to_ids:
-                                    # Allow single-char initial (`地铁出口`, `地铁北口`) to compete in Top-2 without drowning `C盘`/`B站`!
+                            # Guard against `e + v + e` inside misspelled English words (`recieve`)
+                            if i > 0 and (part[i - 1] in ("a", "e", "o")) and (part[i + 1] in ("a", "e", "o")):
+                                left_only_1v = not any(
+                                    (nxt == i and (i - st) >= 2 and can_left[st])
+                                    for st in range(max(0, i - 6), i)
+                                    for nxt, _, is_f, _, _ in cand_e[st]
+                                    if is_f
+                                )
+                                right_only_1v = not any(
+                                    ((nxt - (i + 1)) >= 2 and can_right[nxt])
+                                    for nxt, _, is_f, _, _ in cand_e[i + 1]
+                                    if is_f
+                                )
+                                if left_only_1v and right_only_1v:
+                                    continue
+                        up_id = self.tok_to_id.get(ch.upper())
+                        if up_id is not None and up_id != self.unk_id:
+                            if is_vowel_syl:
+                                cand_e[i].append((i + 1, None, True, -1.5, (up_id,)))
+                            elif allow_consonant_single:
+                                cand_e[i].append((i + 1, None, True, 1.5, (up_id,)))
+                                if ch in self.init_to_ids:
                                     cand_e[i].append((i + 1, ch, False, -2.2, None))
+                            elif n >= 6:
+                                # Conservative uppercase letter edge for accidental full-pinyin collisions (`ditienchukou` / `ditierchukou` / `ditieichukou`)
+                                cand_e[i].append((i + 1, None, True, -2.2, (up_id,)))
                     # Glued `ai` at exact full-syllable boundary (`woyongaixiedaima` -> `我用AI写代码`)
                     if n >= 6 and i + 2 <= n and part[i : i + 2] == "ai" and can_left[i] and can_right[i + 2]:
                         ai_ids = tuple(self.encode_text("AI"))

@@ -2829,7 +2829,7 @@ class LiveOverlayIME:
         raw_cands = list(res.get("candidates", [core]))
         scored_cands: List[Tuple[str, float]] = list(res.get("scored_cands") or [])
 
-        if route in ("L0_EN_LOCK", "L0_EN_PREFIX"):
+        if route in ("L0_EN_LOCK", "L0_EN_PREFIX", "L0_EN_TYPO"):
             cands = raw_cands
         else:
             cands = []
@@ -2852,7 +2852,7 @@ class LiveOverlayIME:
         core_s = core.strip()
         if (
             word_en
-            and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
+            and route not in ("L0_EN_LOCK", "L0_EN_TYPO", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and " " not in core_s
             and core_s.isascii()
             and core_s.isalpha()
@@ -2877,7 +2877,7 @@ class LiveOverlayIME:
         core_clean = core.strip()
         if (
             self._rime_engine is not None
-            and route not in ("L0_EN_PREFIX", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
+            and route not in ("L0_EN_PREFIX", "L0_EN_TYPO", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and core_clean
             and core_clean.isascii()
             and core_clean.islower()
@@ -3549,6 +3549,11 @@ def main():
             ("sange", "三个"),
             ("jintianjiabanma", "今天加班吗"),
             ("diaoyongapijiekou", "调用API接口"),
+            ("recive", "receive"),
+            ("seperate", "separate"),
+            ("wozai ditie e chukou", "我在地铁E出口"),
+            ("wo zai b zhan", "我在B站"),
+            ("ditiecchukou", "地铁C出口"),
         ):
             _, _bcands, _ = _br.predict_candidates(_py_q)
             assert _bcands and _bcands[0] == _exp_top1, f"Expected {_py_q} -> #1 {_exp_top1}, got {_bcands[:5]}"

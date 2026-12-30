@@ -262,7 +262,7 @@ class ImeBridgeServer:
         route = str(res.get("route", "L2_SLM_MIX"))
         raw_cands = list(res.get("candidates", [core]))
 
-        if route == "L0_EN_LOCK":
+        if route in ("L0_EN_LOCK", "L0_EN_PREFIX", "L0_EN_TYPO"):
             cands = raw_cands
         else:
             cands = []
@@ -304,7 +304,7 @@ class ImeBridgeServer:
         rime_eng = getattr(self.engine, "rime_engine", None)
         if (
             rime_eng is not None
-            and route not in ("L1_JIANPIN_IDIOM_POETRY", "L0_EN_PREFIX", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
+            and route not in ("L1_JIANPIN_IDIOM_POETRY", "L0_EN_PREFIX", "L0_EN_TYPO", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and core.isascii()
             and core.islower()
             and len(core) <= 28

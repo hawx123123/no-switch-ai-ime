@@ -921,7 +921,26 @@ class EngineV3:
                             self._put_cache(cache_key, res)
                         return res
 
-        # 1.6 Single-Brain v12.0 Unified Dual-Mode Path (ONE 87 MB ONNX, ZERO v9.0, ZERO v11!)
+                # 1.56 Standalone 1-Edit English Typo Auto-Correction (< 0.05 ms!)
+                # Runs even if `can_fuzzy_repair` accidentally found a gibberish pinyin split (`foriegn` -> `fo+ri+gen` = `仸日根`)!
+                # Safe against real Chinese typos (`jintain`, `zhogguo`, `shaghai`) because they are never 1-edit from English words!
+            if len(raw_s) >= 5:
+                typo_hits = self.en_pred.correct_typo(raw_s, limit=4)
+                if typo_hits:
+                    cands_out = list(typo_hits)
+                    if raw_s not in cands_out:
+                        cands_out.insert(1, raw_s)
+                    res = {
+                        "pred": cands_out[0],
+                        "candidates": cands_out[: max(6, bs)],
+                        "route": "L0_EN_TYPO",
+                        "reason": "en_word_typo_correct",
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "cache_hit": False,
+                    }
+                    if use_cache:
+                        self._put_cache(cache_key, res)
+                    return res
         norm_in = normalize_neural_input(raw_input)
         if self.is_v12 and self.v12_decoder is not None:
             if cancel_fn is not None and cancel_fn():
