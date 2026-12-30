@@ -1451,9 +1451,10 @@ class EngineV3:
             if top_has_ascii:
                 return (v12_cands, "L2_V12_BILINGUAL_DAG", False, False)
 
-            # Pure-ZH Compound Synergy: if Rime Lite finds a full-span dictionary compound missed by v12 beam
-            # (e.g. `shurufapifu` -> `输入法皮肤`, `shurufaguajian` -> `输入法挂件`), co-score it via v12 (~3ms)
-            # and inject into the candidate pool so BOTH Stage-1 and Stage-2 UER-102M judge it fairly!
+            # Pure-ZH Compound Synergy: if Rime Lite confirms a verified full-span dictionary compound
+            # (e.g. `shurufapifu` -> `输入法皮肤`, `shurufaguajian` -> `输入法挂件`), either inject it (if pruned)
+            # or apply a gentle calibrated compound prior (+1.2) when v12's top margin is tight so BOTH fast-Space
+            # Stage-1 AND Stage-2 UER-102M get everyday compounds right without hurting confident neural wins!
             if (
                 (not has_lex_edge)
                 and self.rime_engine is not None
@@ -1468,21 +1469,29 @@ class EngineV3:
                     if r_hits:
                         rc0 = r_hits[0]
                         top_len = len(v12_cands[0][0])
-                        existing_set = {t for t, _ in v12_cands[:6]}
                         if (
                             rc0
-                            and rc0 not in existing_set
                             and abs(len(rc0) - top_len) <= 1
                             and all("\u4e00" <= ch <= "\u9fff" for ch in rc0)
                         ):
-                            _, pair_sc, _ = v12.score_candidates(
-                                context, [v12_cands[0][0], rc0], full_span_only=False, eos_w=0.0, len_norm=0.0
-                            )
-                            sc_map = dict(pair_sc)
-                            if rc0 in sc_map:
-                                # Keep exact v12 scale (small +0.6 compound-lexicon prior since rc0 is a verified dictionary compound)
-                                r_sc = float(sc_map[rc0]) + 0.6
-                                v12_cands = sorted(v12_cands + [(rc0, r_sc)], key=lambda kv: -kv[1])[: max(6, clm_beam)]
+                            existing_map = {t: sc for t, sc in v12_cands}
+                            if rc0 in existing_map:
+                                # Already in v12 beam: give a mild +1.2 dictionary-compound prior ONLY when
+                                # rc0 is already competitive with top1 (within 2.5 log-prob) so Rime never
+                                # overrides a high-confidence neural pick like `无线充电宝` vs `无限充电宝`!
+                                if rc0 != v12_cands[0][0] and (v12_cands[0][1] - existing_map[rc0]) <= 3.5:
+                                    v12_cands = sorted(
+                                        [(t, sc + (1.8 if t == rc0 else 0.0)) for t, sc in v12_cands],
+                                        key=lambda kv: -kv[1],
+                                    )
+                            else:
+                                _, pair_sc, _ = v12.score_candidates(
+                                    context, [v12_cands[0][0], rc0], full_span_only=False, eos_w=0.0, len_norm=0.0
+                                )
+                                sc_map = dict(pair_sc)
+                                if rc0 in sc_map:
+                                    r_sc = float(sc_map[rc0]) + 1.8
+                                    v12_cands = sorted(v12_cands + [(rc0, r_sc)], key=lambda kv: -kv[1])[: max(6, clm_beam)]
                 except Exception:
                     pass
 

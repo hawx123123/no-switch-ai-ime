@@ -205,7 +205,7 @@ class ImeBridgeServer:
         n = len(core)
         if beam <= 0:
             if getattr(self.engine, "is_v9", False):
-                beam = 10 if n <= 10 else (4 if n <= 20 else 1)
+                beam = 6 if n <= 14 else 4
             else:
                 beam = 10 if n <= 12 else (5 if n <= 24 else 4)
 

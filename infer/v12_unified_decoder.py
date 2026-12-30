@@ -420,7 +420,9 @@ class V12UnifiedDecoder:
                             can_0[i] = True
                         if can_1[j]:
                             can_1[i] = True
-                    elif can_0[j] and sub in ft:
+                    elif can_0[j] and len(sub) >= 2 and sub in ft:
+                        # Real 1-edit pinyin typos (`tain`->`tian`, `zhog`->`zhong`, `shagn`->`shang`) have len>=2;
+                        # never mistake a standalone 1-char consonant (`F口`, `B栋`, `D盘`, `K歌`) for a deleted vowel!
                         can_1[i] = True
             if not can_1[0]:
                 return False
@@ -672,7 +674,10 @@ class V12UnifiedDecoder:
                         if is_vowel_syl or allow_consonant_single:
                             up_id = self.tok_to_id.get(ch.upper())
                             if up_id is not None and up_id != self.unk_id:
-                                bias_1 = -1.5 if is_vowel_syl else -0.25
+                                # Vowels a/e/o are also valid Mandarin syllables (`啊/饿/哦`) -> conservative -1.5 prior;
+                                # isolated non-pinyin consonants between full syllables (`F口/D盘/K歌/B栋/C盘/X光/U盘`)
+                                # only fire when `not can_zh_part`, so +1.5 prior balances rare single-letter token log-prob!
+                                bias_1 = -1.5 if is_vowel_syl else 1.5
                                 cand_e[i].append((i + 1, None, True, bias_1, (up_id,)))
                                 if (not is_vowel_syl) and ch in self.init_to_ids:
                                     # Allow single-char initial (`地铁出口`, `地铁北口`) to compete in Top-2 without drowning `C盘`/`B站`!
