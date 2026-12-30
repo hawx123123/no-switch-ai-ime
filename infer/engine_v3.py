@@ -46,8 +46,8 @@ except Exception:
 # Safe zero-false-positive Chinese typing habit normalizer (runs ONLY after L0 guard allows conversion):
 # 1. j/q/x/y + v -> u (e.g. qvan -> quan, xve -> xue, jve -> jue, yvn -> yun): never occurs in English words.
 # 2. Collapse repeated whitespace (e.g. double-space word delimiters) and stray space before `,?!;:`.
-_RE_JQXY_V = re.compile(r"(?<![A-Za-z0-9_@/\.:-])([jqxy])v(e|an|n)(?![A-Za-z0-9_@/\.:-])")
-_RE_JQXY_V_GLUED = re.compile(r"([jqxy])v(e|an|n)")
+_RE_JQXY_V = re.compile(r"(?<![A-Za-z0-9_@/\.:-])([jqxy])v(e|an|n)?(?![A-Za-z0-9_@/\.:-])")
+_RE_JQXY_V_GLUED = re.compile(r"([jqxy])v")
 _RE_MULTI_SP = re.compile(r"[ \t]{2,}")
 _RE_STRAY_PUNCT_SP = re.compile(r"(?<=[A-Za-z0-9\u4e00-\u9fff])\s+([,?!;:])")
 
@@ -63,9 +63,9 @@ def normalize_neural_input(raw_input: str) -> str:
         for tok in parts:
             if tok and not any(ch in tok for ch in ("@", "/", "\\", "_", ":", ".")):
                 if tok.islower():
-                    tok = _RE_JQXY_V_GLUED.sub(r"\1u\2", tok)
+                    tok = _RE_JQXY_V_GLUED.sub(r"\1u", tok)
                 else:
-                    tok = _RE_JQXY_V.sub(r"\1u\2", tok)
+                    tok = _RE_JQXY_V.sub(lambda m: f"{m.group(1)}u{m.group(2) or ''}", tok)
             fixed.append(tok)
         s = " ".join(fixed)
     return s or raw_input

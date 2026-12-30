@@ -590,6 +590,24 @@ class V12UnifiedDecoder:
                             if sub in _BRAND_DISPLAY or (len(sub) >= 5 and sub in self.en_lex):
                                 for disp, f_ids in self.en_lex.get(sub, [])[:1]:
                                     cand_e[i].append((j, None, True, 0.0, f_ids))
+                elif (not has_upper) and (not is_non_alpha_verbatim) and n >= 6 and can_zh_part:
+                    # Also allow high-value curated brands that happen to be valid multi-syllable pinyin
+                    # (`api` = a+pi -> `调用API接口`, `gemini` = ge+mi+ni -> `用Gemini分析`, `cuda` = cu+da)
+                    # at clean Chinese syllable boundaries with conservative -0.8 prior so pure Chinese never flips!
+                    for i in range(n):
+                        for j in range(min(n, i + 10), i + 2, -1):
+                            if i == 0 and j == n:
+                                continue
+                            sub = part[i:j]
+                            if sub in vp:
+                                continue
+                            if sub in _BRAND_DISPLAY and sub in self.en_lex:
+                                # Require left & right remain valid full pinyin so we never slice mid-syllable!
+                                if (i == 0 or self._can_segment_full_pinyin(part[:i])) and (
+                                    j == n or self._can_segment_full_pinyin(part[j:])
+                                ):
+                                    for disp, f_ids in self.en_lex.get(sub, [])[:1]:
+                                        cand_e[i].append((j, None, True, -0.8, f_ids))
 
                 # 2c) Glued trailing unfinished English prefix inside a longer lowercase string
                 #     (`woxianghestarb` -> `我想喝Starbucks`, `woyongpyth` -> `我用Python`, `woyongcurs` -> `我用Cursor`, `dakaifigm` -> `打开Figma`)
@@ -671,6 +689,23 @@ class V12UnifiedDecoder:
                     if i < n - 1 and can_left[i] and can_right[i + 1]:
                         ch = part[i]
                         is_vowel_syl = ch in ("a", "e", "o")
+                        # Guard against chopping misspelled English words like `recieve` (`e` + `v` + `e` -> `阿V阿`):
+                        # a consonant single-letter A-Z MUST NOT sit sandwiched between two 1-char vowels!
+                        if (not is_vowel_syl) and i > 0 and (part[i - 1] in ("a", "e", "o")) and (part[i + 1] in ("a", "e", "o")):
+                            # Check whether left ended ONLY in a 1-char vowel AND right starts ONLY with a 1-char vowel
+                            left_only_1v = not any(
+                                (nxt == i and (i - st) >= 2 and can_left[st])
+                                for st in range(max(0, i - 6), i)
+                                for nxt, _, is_f, _, _ in cand_e[st]
+                                if is_f
+                            )
+                            right_only_1v = not any(
+                                ((nxt - (i + 1)) >= 2 and can_right[nxt])
+                                for nxt, _, is_f, _, _ in cand_e[i + 1]
+                                if is_f
+                            )
+                            if left_only_1v and right_only_1v:
+                                continue
                         if is_vowel_syl or allow_consonant_single:
                             up_id = self.tok_to_id.get(ch.upper())
                             if up_id is not None and up_id != self.unk_id:
@@ -956,16 +991,42 @@ class V12UnifiedDecoder:
             return ([], (time.perf_counter() - t0) * 1000.0)
 
         final_bkt.sort(key=lambda x: x[0], reverse=True)
-        out: List[Tuple[str, float]] = []
+        # Dedup top candidates before optional end-of-clause boundary scoring (fixes `你的Tesla充满了马` -> `吗` & `zai ma` -> `在吗`!)
+        top_final: List[Tuple[float, List[int], np.ndarray, np.ndarray]] = []
         seen_txt = set()
-        for sc, seq, _, _ in final_bkt:
+        for sc, seq, pk_f, pv_f in final_bkt:
             txt = self.decode_ids(seq).strip()
             if not txt or txt in seen_txt:
                 continue
             seen_txt.add(txt)
-            out.append((txt, float(sc)))
-            if len(out) >= beam_size:
+            top_final.append((float(sc), seq, pk_f, pv_f))
+            if len(top_final) >= beam_size:
                 break
+
+        # End-of-clause boundary probability (`eos_w=0.35`, 1 batched 1-token pass ~2ms) on 4+ token clauses:
+        # prevents autoregressive prefix traps (`马` for `马上...` beating `吗`) even on mixed ZH+EN, while
+        # leaving 2-3 char standalone words (`zuka` -> `租卡`) completely untouched!
+        if len(top_final) >= 2 and len(top_final[0][1]) >= 4 and (cancel_fn is None or not cancel_fn()):
+            by_pl: Dict[int, List[int]] = {}
+            for idx_f, (_, _, pk_f, _) in enumerate(top_final):
+                by_pl.setdefault(int(pk_f.shape[3]), []).append(idx_f)
+            eos_bonus = [0.0] * len(top_final)
+            for idxs in by_pl.values():
+                inp_e = np.array([[top_final[k][1][-1]] for k in idxs], dtype=np.int64)
+                pk_e = np.concatenate([top_final[k][2] for k in idxs], axis=1)
+                pv_e = np.concatenate([top_final[k][3] for k in idxs], axis=1)
+                lg_e, _, _ = self.sess.run(None, {"input_ids": inp_e, "past_k": pk_e, "past_v": pv_e})
+                lps_e = _log_softmax(lg_e[:, 0, :])
+                for bi, k in enumerate(idxs):
+                    end_lp = float(np.log(np.sum(np.exp(lps_e[bi, self.end_ids])) + 1e-12))
+                    eos_bonus[k] = 0.35 * end_lp
+            top_final = sorted(
+                [(top_final[k][0] + eos_bonus[k], top_final[k][1], top_final[k][2], top_final[k][3]) for k in range(len(top_final))],
+                key=lambda x: x[0],
+                reverse=True,
+            )
+
+        out: List[Tuple[str, float]] = [(self.decode_ids(seq).strip(), float(sc)) for sc, seq, _, _ in top_final]
         return (out, (time.perf_counter() - t0) * 1000.0)
 
     # ------------------------------------------------------------------

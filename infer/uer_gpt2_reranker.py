@@ -47,6 +47,10 @@ class UerGpt2Reranker:
         self.pad_id = int(self.c2i.get("[PAD]", 0))
         self.unk_id = int(self.c2i.get("[UNK]", 100))
         self.cls_id = int(self.c2i.get("[CLS]", 101))
+        self.end_ids = np.array(
+            [self.c2i[c] for c in ("[SEP]", "。", "？", "！", "，") if c in self.c2i],
+            dtype=np.int64,
+        )
         self.max_ctx_chars = int(max_ctx_chars)
         self.n_layers = 12
         self.n_heads = 12
@@ -106,9 +110,10 @@ class UerGpt2Reranker:
         context: str,
         candidates: List[str],
         len_norm: float = 0.0,
+        eos_w: float = 0.0,
         cancel_fn: Optional[Callable[[], bool]] = None,
     ) -> Optional[Dict[str, float]]:
-        """Score `candidates` under UER-102M using LCP shared-prefix KV-cache + cooperative cancellation.
+        """Score `candidates` under UER-102M using LCP shared-prefix KV-cache + optional end-of-clause boundary score.
         Returns `{cand: score}` or `None` if cancelled."""
         if not candidates:
             return {}
@@ -161,8 +166,9 @@ class UerGpt2Reranker:
             suffixes = [e[lcp_len:] for e in encs]
             max_suf = max((len(s) for s in suffixes), default=0)
             B = len(candidates)
+            need_eos = (eos_w > 0.0) and (len(self.end_ids) > 0)
 
-            if max_suf <= 1:
+            if max_suf == 0 or (max_suf <= 1 and not need_eos):
                 out: Dict[str, float] = {}
                 for c, suf in zip(candidates, suffixes):
                     sc = lcp_score
@@ -175,10 +181,12 @@ class UerGpt2Reranker:
                     out[c] = sc
                 return out
 
-            bid = np.full((B, max_suf - 1), self.pad_id, dtype=np.int64)
+            in_len = max_suf if need_eos else (max_suf - 1)
+            bid = np.full((B, in_len), self.pad_id, dtype=np.int64)
             for bi, suf in enumerate(suffixes):
-                if len(suf) > 1:
-                    bid[bi, : len(suf) - 1] = suf[:-1]
+                take = min(len(suf) if need_eos else max(0, len(suf) - 1), in_len)
+                if take > 0:
+                    bid[bi, :take] = suf[:take]
             lg_b, _, _ = self.sess.run(
                 None,
                 {
@@ -201,6 +209,9 @@ class UerGpt2Reranker:
                         if suf[ti] != self.unk_id:
                             sc += float(lps_b[bi, ti - 1, suf[ti]])
                             nv += 1
+                    if need_eos:
+                        end_lp = float(np.log(np.sum(np.exp(lps_b[bi, len(suf) - 1, self.end_ids])) + 1e-12))
+                        sc += eos_w * end_lp
                 if len_norm > 0.0 and nv > 0:
                     sc = sc / (nv ** len_norm)
                 out[c] = sc
@@ -234,10 +245,12 @@ class UerGpt2Reranker:
             return v11_scored
 
         # Use gamma=0.7 ONLY when caller passed already length-normalized scores (e.g. Track B candidate lists).
-        # For live DAG beams decoding the SAME pinyin string, exact joint log-prob (gamma=0.0) prevents spurious
-        # extra-syllable splits (`shurufaguajian` -> 6-char `输入法挂机安`) from beating real 5-char `输入法挂件`!
+        # For live DAG beams decoding the SAME pinyin string, exact joint log-prob (gamma=0.0) + end-of-clause
+        # boundary score (`eos_w=0.45`) eliminates BOTH spurious syllable splits (`输入法挂机安`) AND broken-prefix
+        # hallucinations (`今天加班马` as prefix of `今天加班马上...` -> `今天加班吗`)!
         gamma = 0.7 if v11_len_normed else 0.0
-        su = self.score_candidates(context, cands, len_norm=gamma, cancel_fn=cancel_fn)
+        eos_w = 0.0 if v11_len_normed else 0.45
+        su = self.score_candidates(context, cands, len_norm=gamma, eos_w=eos_w, cancel_fn=cancel_fn)
         if su is None:
             return None
 

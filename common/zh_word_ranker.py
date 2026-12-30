@@ -51,6 +51,21 @@ class ZhWordFreqRanker:
             except Exception:
                 return []
 
+    def lookup_multi(self, seg_list: Sequence[Sequence[str]], limit: int = 12) -> List[Tuple[str, int]]:
+        """Query across ALL valid minimal-syllable segmentations (e.g. `sange` -> `['san','ge']` + `['sang','e']`,
+        `fangan` -> `['fang','an']` + `['fan','gan']`) and merge by descending real-world frequency weight!"""
+        if self._conn is None or not seg_list:
+            return []
+        if len(seg_list) == 1:
+            return self.lookup(seg_list[0], limit=limit)
+        merged: dict[str, int] = {}
+        for seg in seg_list:
+            for w, wt in self.lookup(seg, limit=limit):
+                if wt > merged.get(w, -1):
+                    merged[w] = wt
+        ranked = sorted(merged.items(), key=lambda kv: (-kv[1], kv[0]))
+        return ranked[:limit]
+
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:

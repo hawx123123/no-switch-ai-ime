@@ -62,7 +62,7 @@ from common.user_dict import UserLexicon
 from common.user_freq import UserFreqStore
 from common.win_tray import WindowsTrayIcon
 from infer.engine_v3 import EngineV3
-from infer.ime_bridge_server import ImeBridgeServer
+from infer.ime_bridge_server import ImeBridgeServer, _enumerate_pinyin_segmentations
 try:
     from common.rime_octagram import RimeOctagramEngine
 except Exception:
@@ -2917,26 +2917,30 @@ class LiveOverlayIME:
                         merged = clean_1
 
                     elif len(syls_c) == 2 and route != "L0_EN_LOCK" and hasattr(self._rime_engine, "decode_pinyin_all"):
-                        s1_chars, _ = self._rime_engine.decode_pinyin_all(syls_c[0], limit=70)
-                        s2_chars, _ = self._rime_engine.decode_pinyin_all(syls_c[1], limit=70)
-                        s1_set = {c for c in s1_chars if len(c) == 1}
-                        s2_set = {c for c in s2_chars if len(c) == 1}
-                        # Strict exact-2-syllable check eliminates Rime prefix leaks (`xihuan`->`西湖`, `gonglue`->`公路`)
-                        # and neural homophone leaks (`bupian`->`不便`, `shuru`->`淑女`)!
-                        rime_2char = [rc for rc in rime_all if rc and len(rc) == 2 and (rc[0] in s1_set) and (rc[1] in s2_set)]
+                        all_2segs = _enumerate_pinyin_segmentations(core_clean, max_syls=2) or [syls_c]
+                        valid_pairs: List[Tuple[set, set]] = []
+                        s1_chars_primary: List[str] = []
+                        for si, seg2 in enumerate(all_2segs):
+                            c1, _ = self._rime_engine.decode_pinyin_all(seg2[0], limit=70)
+                            c2, _ = self._rime_engine.decode_pinyin_all(seg2[1], limit=70)
+                            if si == 0:
+                                s1_chars_primary = c1
+                            valid_pairs.append(({c for c in c1 if len(c) == 1}, {c for c in c2 if len(c) == 1}))
 
                         def _is_valid_2syl(w: str) -> bool:
-                            return len(w) == 2 and (w[0] in s1_set) and (w[1] in s2_set)
+                            return len(w) == 2 and any((w[0] in a) and (w[1] in b) for a, b in valid_pairs)
+
+                        rime_2char = [rc for rc in rime_all if rc and _is_valid_2syl(rc)]
 
                         wr = getattr(self.engine, "word_ranker", None)
-                        wf_2 = wr.lookup(syls_c, limit=12) if wr is not None else []
+                        wf_2 = wr.lookup_multi(all_2segs, limit=12) if wr is not None else []
                         wf_2_high = [w for w, wt in wf_2 if wt >= 100]
                         wf_2_low = [w for w, wt in wf_2 if wt < 100]
                         neural_top1 = next((nc for nc in cands if nc and _is_valid_2syl(nc)), None)
 
                         clean_2: List[str] = []
                         seen_2 = set()
-                        # Tier 1: High-frequency verified dictionary words (Wanxiang CC-BY-4.0 + THUOCL: `够好`, `候选`, `没事`, `优化`, `攻略`)
+                        # Tier 1: High-frequency verified dictionary words (Wanxiang CC-BY-4.0 + THUOCL: `三个`, `够好`, `候选`, `没事`, `优化`, `攻略`)
                         for w in wf_2_high:
                             if w not in seen_2:
                                 seen_2.add(w)
@@ -2951,7 +2955,7 @@ class LiveOverlayIME:
                                 seen_2.add(w)
                                 clean_2.append(w)
                         # Tier 4: First-syllable 70 single characters for flexible composition
-                        for fc in s1_chars[:70]:
+                        for fc in s1_chars_primary[:70]:
                             if fc and len(fc) == 1 and fc not in seen_2:
                                 seen_2.add(fc)
                                 clean_2.append(fc)
@@ -2976,7 +2980,8 @@ class LiveOverlayIME:
                             and len(syls_c) in (3, 4)
                             and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_PARTIAL_JP", "L2_V12_FUZZY_DAG")
                         ):
-                            wf_34 = wr.lookup(syls_c, limit=6)
+                            all_34segs = _enumerate_pinyin_segmentations(core_clean, max_syls=4) or [syls_c]
+                            wf_34 = wr.lookup_multi(all_34segs, limit=6)
                             if wf_34:
                                 promoted = [w for w, _ in wf_34]
                                 new_m: List[str] = []
@@ -3541,6 +3546,9 @@ def main():
             ("zuka", "租卡"),
             ("shurufaguajian", "输入法挂件"),
             ("shurufapifu", "输入法皮肤"),
+            ("sange", "三个"),
+            ("jintianjiabanma", "今天加班吗"),
+            ("diaoyongapijiekou", "调用API接口"),
         ):
             _, _bcands, _ = _br.predict_candidates(_py_q)
             assert _bcands and _bcands[0] == _exp_top1, f"Expected {_py_q} -> #1 {_exp_top1}, got {_bcands[:5]}"

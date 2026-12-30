@@ -114,6 +114,55 @@ def _build_open_pipe_sa(include_sacl: bool = True):
     return sa, p_sd
 
 
+def _enumerate_pinyin_segmentations(py_str: str, max_syls: int = 4) -> List[List[str]]:
+    """Return ALL valid minimal-syllable segmentations for a 2-4 syllable pinyin string
+    (e.g. `sange` -> `[['san', 'ge'], ['sang', 'e']]`, `fangan` -> `[['fang', 'an'], ['fan', 'gan']]`).
+    Eliminates greedy `n+g` mis-splits (`sange` -> `桑` instead of `三个`!)."""
+    s = (py_str or "").strip().lower()
+    if not s or not s.isascii():
+        return []
+    parts = [p for p in re.split(r"[\s']+", s) if p]
+    if not parts or any(not p.isalpha() for p in parts):
+        return []
+    all_part_segs: List[List[List[str]]] = []
+    for part in parts:
+        n = len(part)
+        dp_len: List[int] = [999] * (n + 1)
+        dp_len[n] = 0
+        for i in range(n - 1, -1, -1):
+            for j in range(min(n, i + 6), i, -1):
+                if part[i:j] in VALID_PINYIN and dp_len[j] + 1 < dp_len[i]:
+                    dp_len[i] = dp_len[j] + 1
+        if dp_len[0] > max_syls:
+            return []
+        min_k = dp_len[0]
+        p_out: List[List[str]] = []
+
+        def _dfs(idx: int, cur: List[str]) -> None:
+            if len(p_out) >= 8:
+                return
+            if idx == n:
+                p_out.append(list(cur))
+                return
+            rem = min_k - len(cur)
+            for j in range(min(n, idx + 6), idx, -1):
+                if part[idx:j] in VALID_PINYIN and dp_len[j] == rem - 1:
+                    cur.append(part[idx:j])
+                    _dfs(j, cur)
+                    cur.pop()
+
+        _dfs(0, [])
+        if not p_out:
+            return []
+        all_part_segs.append(p_out)
+
+    # Cartesian product across whitespace/apostrophe-separated parts (usually 1 part -> trivial)
+    res: List[List[str]] = [[]]
+    for p_segs in all_part_segs:
+        res = [a + b for a in res for b in p_segs][:8]
+    return [r for r in res if 1 <= len(r) <= max_syls]
+
+
 def _segment_pinyin_syllables(py_str: str) -> List[str]:
     """Segment clean lowercase pinyin into Mandarin syllables preferring fewest (longest valid) syllables."""
     s = (py_str or "").strip().lower()
@@ -205,7 +254,7 @@ class ImeBridgeServer:
         n = len(core)
         if beam <= 0:
             if getattr(self.engine, "is_v9", False):
-                beam = 6 if n <= 14 else 4
+                beam = 7 if n <= 16 else 6
             else:
                 beam = 10 if n <= 12 else (5 if n <= 24 else 4)
 
@@ -289,17 +338,24 @@ class ImeBridgeServer:
                             clean_1.append(core)
                         cands = clean_1
                     elif len(syls_c) == 2 and route != "L0_EN_LOCK":
-                        s1_chars, _ = rime_eng.decode_pinyin_all(syls_c[0], limit=70)
-                        s2_chars, _ = rime_eng.decode_pinyin_all(syls_c[1], limit=70)
-                        s1_set = {c for c in s1_chars if len(c) == 1}
-                        s2_set = {c for c in s2_chars if len(c) == 1}
-                        rime_2char = [rc for rc in rime_all if rc and len(rc) == 2 and (rc[0] in s1_set) and (rc[1] in s2_set)]
+                        all_2segs = _enumerate_pinyin_segmentations(core, max_syls=2) or [syls_c]
+                        # Union exact pronunciation sets across all valid 2-syllable splits (`san+ge` & `sang+e`)
+                        valid_pairs: List[Tuple[set, set]] = []
+                        s1_chars_primary: List[str] = []
+                        for si, seg2 in enumerate(all_2segs):
+                            c1, _ = rime_eng.decode_pinyin_all(seg2[0], limit=70)
+                            c2, _ = rime_eng.decode_pinyin_all(seg2[1], limit=70)
+                            if si == 0:
+                                s1_chars_primary = c1
+                            valid_pairs.append(({c for c in c1 if len(c) == 1}, {c for c in c2 if len(c) == 1}))
 
                         def _is_valid_2syl(w: str) -> bool:
-                            return len(w) == 2 and (w[0] in s1_set) and (w[1] in s2_set)
+                            return len(w) == 2 and any((w[0] in a) and (w[1] in b) for a, b in valid_pairs)
+
+                        rime_2char = [rc for rc in rime_all if rc and _is_valid_2syl(rc)]
 
                         wr = getattr(self.engine, "word_ranker", None)
-                        wf_2 = wr.lookup(syls_c, limit=12) if wr is not None else []
+                        wf_2 = wr.lookup_multi(all_2segs, limit=12) if wr is not None else []
                         wf_2_high = [w for w, wt in wf_2 if wt >= 100]
                         wf_2_low = [w for w, wt in wf_2 if wt < 100]
                         neural_top1 = next((nc for nc in cands if nc and _is_valid_2syl(nc)), None)
@@ -317,7 +373,7 @@ class ImeBridgeServer:
                             if w not in seen_2:
                                 seen_2.add(w)
                                 clean_2.append(w)
-                        for fc in s1_chars[:70]:
+                        for fc in s1_chars_primary[:70]:
                             if fc and len(fc) == 1 and fc not in seen_2:
                                 seen_2.add(fc)
                                 clean_2.append(fc)
@@ -339,7 +395,8 @@ class ImeBridgeServer:
                             and len(syls_c) in (3, 4)
                             and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_PARTIAL_JP", "L2_V12_FUZZY_DAG")
                         ):
-                            wf_34 = wr.lookup(syls_c, limit=6)
+                            all_34segs = _enumerate_pinyin_segmentations(core, max_syls=4) or [syls_c]
+                            wf_34 = wr.lookup_multi(all_34segs, limit=6)
                             if wf_34:
                                 promoted = [w for w, _ in wf_34]
                                 new_c: List[str] = []
