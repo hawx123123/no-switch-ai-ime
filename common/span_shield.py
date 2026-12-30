@@ -263,7 +263,7 @@ def run_with_span_shield(
     }
 
 
-def run_unimetype_with_span_shield(eng, case: Dict, beam_size: int = 5) -> Dict:
+def run_benchmark_case_with_span_shield(eng, case: Dict, beam_size: int = 5) -> Dict:
     inp = case["input"]
     ctx = case.get("context", "") or ""
     op = case.get("operation", "convert")

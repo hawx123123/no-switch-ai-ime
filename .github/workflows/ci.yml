@@ -1,0 +1,71 @@
+name: FluxIME CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile-check all Python modules
+        run: python -m compileall -q common infer scripts train data_factory
+
+      - name: Run pure-Python core guard & predictor unit tests
+        run: |
+          python - <<'EOF'
+          from common.en_complete import EnglishWordPredictor
+          from common.ime_extras import expand_v_and_shortcuts
+          from common.l0_guard import check_l0_passthrough
+          from common.settings_store import SettingsStore
+          from common.user_freq import UserFreqStore
+          import tempfile
+          from pathlib import Path
+
+          # 1. L0 zero-over-sinicization guard
+          assert check_l0_passthrough("git commit -m fix")[0] is True
+          assert check_l0_passthrough("hello world")[0] is True
+          assert check_l0_passthrough("e")[0] is True
+          assert check_l0_passthrough("xi'an fang'an")[0] is False
+          assert check_l0_passthrough("woyaoquditieekou")[0] is False
+          assert check_l0_passthrough("jintain zhogguo")[0] is False
+
+          # 2. English word prefix prediction
+          ep = EnglishWordPredictor(top_n=20000)
+          assert "Python" in ep.predict_word("pyth", limit=3)
+          assert "Starbucks" in ep.predict_word("starb", limit=3)
+          assert "hello" in ep.predict_word("hel", limit=4)
+
+          # 3. Strict v-mode math & date shortcuts
+          assert expand_v_and_shortcuts("v128*64", True, False)[0] == "8192"
+          assert len(expand_v_and_shortcuts("vrq", True, False)) >= 1
+          assert expand_v_and_shortcuts("sj", True, False) == []
+
+          # 4. Settings & LRU user frequency
+          with tempfile.TemporaryDirectory() as td:
+              st = SettingsStore(Path(td) / "settings.json")
+              assert st.get("smart_zh_punct") is True
+              uf = UserFreqStore(Path(td) / "uf.json", max_keys=2)
+              uf.record("a", "阿")
+              uf.record("b", "吧")
+              uf.rerank("a", ["阿", "啊"])
+              uf.record("c", "擦")
+              assert "a" in uf.data and "b" not in uf.data
+
+          print("ALL_CI_CORE_TESTS_PASSED")
+          EOF

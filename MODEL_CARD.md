@@ -1,39 +1,38 @@
-# Model Card — 流韵输入法 · FluxIME `v11.0` Dual-Track Flagship (`V11CharLM 58.3M` + `v9.0-Qwen4L 91.8M`)
+# Model Card — 流韵输入法 · FluxIME `v0.12.2` Bilingual Zero-Shift Models
 
-## Architecture Overview
-FluxIME `v11.0` pairs two compact pure-CPU ONNX models (`0 MB` GPU VRAM, **zero `366 MB .gram` required**):
+## Model Family Overview
+FluxIME `v0.12.2` releases clean, pure-CPU (`0 MB` GPU VRAM) neural weights purpose-built for **Zero-Shift Chinese-English Mixed Input**, cleanly decoupled from any OS wrapper or installer:
 
-### Track 1: `V11CharLM` (Pure-Chinese Sentences, Hard Homophone Reranking & Partial Jianpin)
-- **Architecture**: Decoder-only Character-Level Chinese Causal LM (`12` layers, `d_model=640`, GQA `10` Q heads / `2` KV heads, SwiGLU `d_ff=1792`, RoPE, RMSNorm, tied embeddings)
-- **Vocabulary**: **`8,192`** atomic single-character tokens (100% GB2312 `6,763/6,763` + `1,300+` classical poetry/name Hanzi + punctuation) — eliminates BPE UTF-8 byte-splitting on rare Hanzi
-- **Parameters**: **`58.34M`**
-- **Quantization & Footprint**: ONNX Runtime **Per-Channel `QInt8`** (`MatMul`) + **`FP16`** (`Gather` embeddings):
-  - `v11_charlm_int8.onnx`: **`66.60 MB`** (`60.60 MB` zipped with vocab & config)
-  - FP32 PyTorch ↔ ONNX KV-cache parity: `1.81e-05` (`100%` Top-1 agreement)
-  - Per-Channel `QInt8` max log-prob diff vs FP32: `0.315` (4× tighter than Per-Tensor `QUInt8` `1.260`)
-- **Decoding Engine (`infer/charlm_pinyin_decoder.py`)**:
-  - True Character-Position Pinyin-DAG Constrained Beam Search with wide initial beam (`beam0 = 20`)
-  - Exact modern Mandarin pronunciation intersection (`413` syllables, purging archaic dialect readings and prefix leaks)
-  - Native support for glued pinyin, spaced pinyin, and arbitrary-position partial jianpin (`wojtqchifan → 我今天去吃饭`)
-- **Training Data & Zero-Leakage Protocol**:
-  - `801.3M` unique pure-Chinese characters (`1,279,246` documents from public Chinese Wikipedia, FineWeb-Edu CN v2, Zhihu-KOL, Firefly, COIG-CQIA, and daily dialogue corpora)
-  - Filtered against all 6 blind evaluation suites (`550,363` overlapping sentences removed via exact match, `>=5`-char substring, and 4-gram overlap `>= 0.6`)
-  - Trained for `12,000` steps (`1.57B` char-steps, BF16 + `torch.compile`, cosine LR `6e-4 → 3e-5`), converging smoothly from `val_ppl = 27.35` (step 1k) to **`val_ppl = 13.981`** (`val_loss = 2.6377` at step 12k)
+### 1. `FluxIME v12.0 Unified Bilingual Decoder` (`onnx_v12_unified/` & `FluxIME_v12_Unified_Q8_0.gguf`)
+- **Role**: Primary Zero-Shift Bilingual Front-Door (Pure-ZH + Glued/Spaced ZH+EN + Single-Letter `A–Z` + Trailing English Prefix Prediction + Partial Jianpin + 1-Edit Fuzzy Repair).
+- **Architecture**: Decoder-only Causal LM (`12` layers, `d_model=640`, GQA `10` Q heads / `2` KV heads, SwiGLU `d_ff=1792`, RoPE, RMSNorm, tied embeddings, `~61M` params).
+- **Vocabulary (`12,288` unified tokens)**:
+  - Atomic Chinese character table (`8,192` chars covering 100% GB2312 + classical/name Hanzi + punctuation)
+  - Control tokens (`<CTX>`, `<RAW>`, `<OUT>`, `<SEP>`)
+  - English/Tech/Brand BPE subword table (`4,092` tokens) — enables joint Chinese + English scoring in ONE neural beam with zero byte-splitting on Hanzi.
+- **Formats & Footprints**:
+  - **ONNX INT8+FP16** (`v12_unified_int8.onnx` + vocab + config): **`87.2 MB`** (Per-Channel `QInt8` MatMul + `FP16` Gather embeddings; `fp16` bounded incremental KV-cache).
+  - **Standard `GGUF Q8_0`** (`FluxIME_v12_Unified_Q8_0.gguf`): **`62.06 MB`** (`llama.cpp` compatible `llama` architecture with NeoX→Llama RoPE permutation and Unigram tokenizer; `Pearson r = 0.99936` logit parity vs ONNX).
 
-### Track 2: `v9.0-Qwen4L` (Mixed ZH-EN, Developer CLI, Code & Physical Typos)
-- **Architecture**: `91.80M` Asymmetric Pretrained `Qwen2.5-4L` Bidirectional Encoder + `2L` Cased Hybrid Decoder (`117.18 MB` INT8+FP16 ONNX)
-- **Protection Stack**: `L0` Pure-EN/Code Guard (`100.0%` zero-over-sinicization) + `SpanShield` structural wrapper + `4–7` char Idiom/Poetry Jianpin Index (`8.4 MB`) + `19 MB` pruned single-char dictionary (`105`-char / 15-page recall)
+### 2. `FluxIME v9.0-Qwen4L` (`onnx_v9_full_4L/`)
+- **Role**: Specialized Fallback for Heavy Double-Space Noise, Complex Multi-Typo Streams, Developer CLI & Code-Comment Mixed Spans.
+- **Architecture**: `91.8M` Asymmetric Bidirectional `Qwen2.5-4L` Encoder + `2L` Cased Hybrid Decoder (`117.2 MB` INT8+FP16 ONNX).
 
-## Blind Multi-Track Evaluation (Windows Intel Core i5-12450H Pure CPU, `0 MB VRAM`)
+### 3. Optional Pluggable Pure-Chinese Stage-2 Reranker (`onnx_uer_gpt2/`)
+- **Base Model**: Open-source Apache-2.0 `uer/gpt2-chinese-cluecorpussmall` (`102M` params), exported to Per-Channel INT8+FP16 ONNX (`130.1 MB`) with Longest-Common-Prefix (LCP) KV-cache splitting (`~35.8 ms` P50 background refine).
+- **Mixed Isolation**: Strictly skipped whenever top candidates contain any ASCII `[A-Za-z0-9]` so English/mixed spans are never corrupted.
+- **Swappable by Design**: Users or integrators can omit this pack or swap in any stronger open-source pure-Chinese LM (see [`docs/ARCHITECTURE_AND_FUSION_GUIDE.md`](./docs/ARCHITECTURE_AND_FUSION_GUIDE.md)).
 
-| Track (`6,000`-case neutral suite, 84.7% pure-ZH) | `v9.0-4L` Lite (no `.gram`) | `v9.0-4L` Full (`+366MB .gram`) | **`v11.0` Dual-Track (ZERO `.gram`!)** |
-| :--- | :---: | :---: | :---: |
-| Pure-ZH 23-Domain Sentences (`2,000`, raw glued) | `51.40%` | `59.10%` | **`71.70%`** (`+20.30%` vs Lite) |
-| Hard Homophone Reranking (`2,000`) | `49.90%` | `49.90%` | **`75.35%`** (`+25.45%`) |
-| End-to-End Mixed / Typo Suite (`1,400`) | `49.21%` | `52.50%` | `45.36%` |
-| Zero-Switch Mixed / CLI / Boundary (`600`) | `65.17%` | `65.33%` | `61.33%` (protected spans `87.1%`) |
-| **Micro-6000 Overall** | **`51.67%`** | **`55.12%`** | **`65.73%`** (`+14.06%` vs Lite) |
+## Benchmarks (Windows Intel Core i5-12450H Pure CPU, `0 MB` VRAM)
 
-## Known Limitations & Privacy
-- Legacy 2005–2011 news named entities, fictional novel/game proper nouns, and newly coined internet slang remain weaker than cloud-backed commercial IMEs; mitigated in daily use via local self-learning word frequency (`user_freq.json`) and custom hotwords (`user_dict.json`).
-- **100% Offline & Zero Telemetry**: All keystrokes and inference stay strictly on-device with zero network transmission.
+500-case stratified multi-track blind benchmark (`167` Pure-ZH 23-Domain + `167` Context Homophone Rerank + `116` End-to-End Mixed/Typo + `50` Mixed/CLI/Boundary):
+
+| Configuration | Resident RAM | Live Keystroke P50 | Track A Pure-ZH | Track B Rerank | Track C End-to-End | Track D Mixed / CLI | **Overall (500)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Qwen2.5-0.5B Q4_K_M` (630M, `llama.cpp`) | `530–720 MB` | `~900 ms` *(full)* | `74.85%` | `82.04%` | `50.86%` | `62.00%` | `70.40%` |
+| `FluxIME v12.1` (`v11` + `UER-102M` + `v9.0`) | `495.6 MB` | `19.9 ms` | `74.25%` | `82.04%` | `54.31%` | `58.00%` | `70.60%` |
+| **`FluxIME v12.2` (`v12.0` + `UER-102M` + `v9.0`)** | **`545.9 MB`** | **`44.1 ms`** | **`73.05%`** | **`83.23%`** | **`53.45%`** | **`70.00%`** | **`71.60%`** |
+
+## Privacy & License
+- **100% Local Offline, Zero Telemetry**: All keystrokes and inference stay strictly on-device.
+- **License**: Apache License 2.0 (`FluxIME` weights & code; `uer/gpt2-chinese-cluecorpussmall` base).

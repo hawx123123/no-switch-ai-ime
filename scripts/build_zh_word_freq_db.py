@@ -13,7 +13,7 @@ import zipfile
 from collections import defaultdict
 from pathlib import Path
 
-ROOT = Path(r"E:\04_其他会话与工具项目归档\2026-12-24_AI无切换中英混输输入法架构方案\v3_neural")
+ROOT = Path(__file__).resolve().parents[1]
 ZIP_PATH = ROOT / "raw_cache" / "rime_lmdg" / "wanxiang_dicts_full.zip"
 THUOCL_DIR = ROOT / "raw_cache" / "rime_lmdg" / "thuocl_raw"
 OUT_DB = ROOT / "assets" / "word_freq_zh.sqlite"
