@@ -12,6 +12,7 @@ Architecture & Speed Optimizations (grounded in Tri-Engine audit):
 """
 from __future__ import annotations
 from collections import OrderedDict
+import re
 import threading
 import time
 from pathlib import Path
@@ -19,6 +20,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import onnxruntime as ort
+
+_RE_UER_TOK = re.compile(r"[A-Za-z0-9]+|.")
+_RE_HAS_CJK_UER = re.compile(r"[\u4e00-\u9fff]")
+_RE_ASCII_RUN = re.compile(r"[A-Za-z0-9]+")
 
 
 def _log_softmax(x: np.ndarray) -> np.ndarray:
@@ -74,15 +79,59 @@ class UerGpt2Reranker:
         self._empty_ctx = self._prefill_context("")
 
     def encode(self, text: str) -> List[int]:
+        """Native BERT-Chinese WordPiece encoding (matches `uer/gpt2-chinese-cluecorpussmall` pretraining!):
+        maps whole ASCII/alnum runs (`excel`, `ai`, `bug`, `python`, `api`, `e`) to their native single vocab IDs
+        or greedy `##` WordPiece subwords instead of shattering them letter-by-letter!"""
         c2i = self.c2i
         unk = self.unk_id
         out: List[int] = []
-        for ch in (text or ""):
-            tid = c2i.get(ch)
-            if tid is None and ch.isascii() and ch.isupper():
-                tid = c2i.get(ch.lower())
-            out.append(tid if tid is not None else unk)
+        for piece in _RE_UER_TOK.findall(text or ""):
+            if piece.isascii() and piece.isalnum():
+                low = piece.lower()
+                tid = c2i.get(low)
+                if tid is not None:
+                    out.append(tid)
+                else:
+                    # Greedy WordPiece longest-match fallback
+                    i = 0
+                    sub: List[int] = []
+                    ok = True
+                    while i < len(low):
+                        found = None
+                        for j in range(len(low), i, -1):
+                            wp = low[i:j] if i == 0 else ("##" + low[i:j])
+                            wid = c2i.get(wp)
+                            if wid is not None:
+                                found = (j, wid)
+                                break
+                        if found is None:
+                            ok = False
+                            break
+                        sub.append(found[1])
+                        i = found[0]
+                    if ok and sub:
+                        out.extend(sub)
+                    else:
+                        out.append(unk)
+            else:
+                if piece == " ":
+                    continue
+                tid = c2i.get(piece)
+                out.append(tid if tid is not None else unk)
         return out
+
+    def can_score_mixed(self, candidates: List[str]) -> bool:
+        """Return True iff UER-102M can score mixed ZH+EN candidates fairly with ZERO channel/tokenization bias:
+        requires CJK presence AND identical ASCII spans across top-2 candidates (e.g. `导出Excel表格` vs `倒出Excel表格`,
+        `我很爱看AI短剧` vs `我很爱看AI短句`), so any English tokenization/channel cost cancels out identically!"""
+        if len(candidates) < 2:
+            return False
+        top2 = candidates[:2]
+        if not any(_RE_HAS_CJK_UER.search(c) for c in top2):
+            return False
+        spans0 = [m.group(0).lower() for m in _RE_ASCII_RUN.finditer(top2[0])]
+        spans1 = [m.group(0).lower() for m in _RE_ASCII_RUN.finditer(top2[1])]
+        return bool(spans0) and (spans0 == spans1)
 
     def _prefill_context(self, context: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         ctx_tail = (context or "")[-self.max_ctx_chars :]
@@ -225,6 +274,7 @@ class UerGpt2Reranker:
         margin_skip: float = 6.0,
         cancel_fn: Optional[Callable[[], bool]] = None,
         v11_len_normed: bool = False,
+        weight_override: Optional[float] = None,
     ) -> Optional[List[Tuple[str, float]]]:
         """Fuse top-K `v11` candidates with UER-102M using calibrated max-centered log-probs.
         Returns reranked full list `[(cand, fused_score), ...]` or `None` if cancelled."""
@@ -261,7 +311,7 @@ class UerGpt2Reranker:
             s11 = {c: float(sc) / (max(1, len(c)) ** gamma) for c, sc in head}
         m11 = max(s11.values())
         mu = max(su.values())
-        w = 0.55 if (context and context.strip()) else 0.50
+        w = float(weight_override) if weight_override is not None else (0.55 if (context and context.strip()) else 0.50)
 
         fused_head = sorted(
             [(c, (1.0 - w) * (s11[c] - m11) + w * (su[c] - mu)) for c in cands],

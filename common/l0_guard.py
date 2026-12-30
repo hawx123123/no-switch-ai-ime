@@ -162,6 +162,9 @@ def check_l0_passthrough(raw_input: str, context: str = "") -> Tuple[bool, str]:
     # Never L0-lock if input already contains CJK characters
     if _RE_CJK.search(s):
         return (False, "has_cjk")
+    # Never L0-lock zero-Shift inline backtick English pins (`wohenaikan`ai`duanju`, `` `recive``)
+    if "`" in s and "```" not in s and len(s) >= 2:
+        return (False, "inline_backtick_pin")
 
     # 1. Single-token hard locks: URL, Path, Email, Hotkey, Constant/Camel/Snake Identifier, Noise
     if " " not in s:

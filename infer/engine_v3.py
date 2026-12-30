@@ -61,7 +61,7 @@ def normalize_neural_input(raw_input: str) -> str:
         parts = s.split(" ")
         fixed = []
         for tok in parts:
-            if tok and not any(ch in tok for ch in ("@", "/", "\\", "_", ":", ".")):
+            if tok and not any(ch in tok for ch in ("@", "/", "\\", "_", ":", ".", "`")):
                 if tok.islower():
                     tok = _RE_JQXY_V_GLUED.sub(r"\1u", tok)
                 else:
@@ -602,13 +602,29 @@ class EngineV3:
         scored_cands: List[Tuple[str, float]],
         cancel_fn=None,
     ) -> Optional[List[Tuple[str, float]]]:
-        """Thread-safe Stage-2 UER-102M fusion reranker for live two-stage desktop refine."""
+        """Thread-safe Stage-2 UER-102M WordPiece fusion reranker (pure-ZH + eligible mixed ZH+EN)."""
         if self.uer_reranker is None or len(scored_cands) < 2:
             return scored_cands
+        is_mix = any(_RE_HAS_ASCII_ALNUM.search(t) for t, _ in scored_cands[:2])
+        w_ov = None
+        if is_mix:
+            if not (hasattr(self.uer_reranker, "can_score_mixed") and self.uer_reranker.can_score_mixed([t for t, _ in scored_cands[:2]])):
+                return scored_cands
+            w_ov = float(self.v12_decoder.wfst.uer_w_mixed) if (self.v12_decoder is not None and hasattr(self.v12_decoder, "wfst")) else 0.45
         with self._infer_lock:
-            return self.uer_reranker.fuse_v11_candidates(
-                context, scored_cands, top_k=5, margin_skip=6.0, cancel_fn=cancel_fn
+            fused = self.uer_reranker.fuse_v11_candidates(
+                context, scored_cands, top_k=5, margin_skip=8.0 if is_mix else 6.0, cancel_fn=cancel_fn, weight_override=w_ov
             )
+            if fused and len(fused) >= 3:
+                t0_asc = bool(_RE_HAS_ASCII_ALNUM.search(fused[0][0]))
+                if bool(_RE_HAS_ASCII_ALNUM.search(fused[1][0])) == t0_asc:
+                    for idx_o in range(2, len(fused)):
+                        if bool(_RE_HAS_ASCII_ALNUM.search(fused[idx_o][0])) != t0_asc:
+                            out_l = list(fused)
+                            opp = out_l.pop(idx_o)
+                            out_l.insert(1, opp)
+                            return out_l
+            return fused
 
     def _score_candidate_with_mem(
         self,
@@ -802,7 +818,8 @@ class EngineV3:
         bs = beam_size or self.beam_size
         lex_ver = getattr(self.domain_lexicon, "version", 0) if self.domain_lexicon is not None else 0
         fuzzy_sig = len(getattr(self.charlm_decoder, "southern_fuzzy", {}) or {}) if self.charlm_decoder is not None else 0
-        cache_key = (context[-160:] if context else "", raw_input, bs, lex_ver, fuzzy_sig, bool(rerank))
+        wfst_sig = self.v12_decoder.wfst.sig() if (self.v12_decoder is not None and hasattr(self.v12_decoder, "wfst")) else ()
+        cache_key = (context[-160:] if context else "", raw_input, bs, lex_ver, fuzzy_sig, bool(rerank), wfst_sig)
         with self._infer_lock:
             if use_cache and cache_key in self._cache:
                 self._cache.move_to_end(cache_key)
@@ -993,24 +1010,27 @@ class EngineV3:
                 self._put_cache(cache_key, res)
             return res
 
-        # 1.7 Flagship v12.2 Bilingual Tri-Engine Front-Door (`v12.0 Unified Dual-Lane` + `UER-102M pure-ZH` + `v9.0` fallback)
-        # Replaces fragile pure-ZH v11 + regex slicing with ONE unified 12,288 ZH+EN neural DAG that natively scores:
-        #   - Pure Chinese full pinyin + multi-clause punctuation + UER-102M Stage-2 semantic reranking
-        #   - Glued & spaced ZH+EN (`xiufubug`, `qingshuruvipmima`, `xiegepythondaima`, `wo hen ai yong ai xie daima`)
-        #   - Single-letter A-Z mixed (`woyaoquditieekou` -> `我要去地铁E口`, `ditieakou/bkou/ckou/dkou`, `B站`, `A座`, `X光`)
-        #   - Glued & spaced trailing English prefix prediction (`woxianghestarb`, `woyongpyth`, `woyongcurs`, `dakaifigm`)
-        #   - 1-edit pure-ZH typos (`jintain`, `zhogguo`) & partial jianpin (`wojtqchifan`, `nihaowsm`)
-        # Heavy double-space noise, CLI flags, code snippets, and unsegmented multi-typos fall cleanly through to v9.0-4L!
+        # 1.7 Flagship Unified Noisy-Channel WFST Route (`v12 WFST Dual-Lane` + `UER-102M WordPiece Bilingual Rerank`)
+        # Handles pure-ZH, glued/spaced ZH+EN, single-letter A-Z, inline backtick `` ` `` zero-Shift pins,
+        # double-space bracketed EN spans (`wohenaikan  ai  duanju`), 1-edit EN/ZH typos, and 1-shot learned spans!
+        has_backtick_pin = ("`" in raw_input and "```" not in raw_input)
+        allow_dbl_sp_wfst = False
+        if "  " in raw_input:
+            _dbl_cnt = len(re.findall(r"\s{2,}", raw_input.strip()))
+            _sp_parts = [p for p in re.split(r"\s+", raw_input.strip()) if p]
+            if _dbl_cnt <= 2 and any(len(p) >= 5 for p in _sp_parts):
+                allow_dbl_sp_wfst = True
         if (
             self.v12_decoder is not None
             and (not self.is_v12)
-            and ("  " not in raw_input)
-            and (4 <= len(norm_in) <= 160)
-            and (not _RE_CLI_OR_CODE_SIG.search(norm_in))
+            and (("  " not in raw_input) or allow_dbl_sp_wfst or has_backtick_pin)
+            and ((2 <= len(raw_input.strip()) <= 160) if has_backtick_pin else (4 <= len(norm_in) <= 160))
+            and (has_backtick_pin or (not _RE_CLI_OR_CODE_SIG.search(norm_in)))
         ):
+            v12_route_in = raw_input.strip() if (allow_dbl_sp_wfst or has_backtick_pin) else norm_in
             v12_out = self._try_v12_bilingual_tri_route(
                 raw_input=raw_input,
-                norm_in=norm_in,
+                norm_in=v12_route_in,
                 context=context,
                 bs=bs,
                 rerank=rerank,
@@ -1437,18 +1457,19 @@ class EngineV3:
             if (not is_f) and (fids is None) and not any(e[2] or e[4] is not None for e in row)
         ]
 
-        # Check if user's custom lexicon matched inside this clause (skip UER overwrite if so)
+        # Check if user's custom or 1-shot learned lexicon matched inside this clause (protect learned spans from UER overwrite!)
         has_lex_edge = False
         if self.domain_lexicon is not None and getattr(self.domain_lexicon, "has_entries", False):
-            compact_cl = re.sub(r"[\s']+", "", cl.lower())
+            compact_cl = re.sub(r"[\s'`]+", "", cl.lower())
             for pos in range(max(0, len(compact_cl) - 2)):
                 if self.domain_lexicon.probe_spans(compact_cl, pos, max_span_len=24, per_span_limit=1):
                     has_lex_edge = True
                     break
 
+        has_backtick = ("`" in cl)
         clm_beam = max(5, min(bs, 10))
         if not non_full_pos:
-            # Clean Dual-Lane Coverage: pure ZH, mixed ZH+EN, single-letter A-Z, glued/spaced EN prefix, or domain lexicon!
+            # Clean Dual-Lane Coverage: pure ZH, mixed ZH+EN, single-letter A-Z, backtick-pinned EN, 1-edit EN typo, or learned span!
             v12_cands, _ = v12.decode_dual_lane_beam(
                 cl,
                 context=context,
@@ -1465,10 +1486,51 @@ class EngineV3:
             if not v12_cands:
                 return None
 
-            # CRITICAL MIXED GUARD: NEVER pass mixed candidates containing ANY ASCII letter/digit into UER-102M!
-            top_has_ascii = any(_RE_HAS_ASCII_ALNUM.search(t) for t, _ in v12_cands[:2])
+            def _preserve_bilingual_slot2(c_list: List[Tuple[str, float]]) -> List[Tuple[str, float]]:
+                if len(c_list) < 3 or has_backtick:
+                    return c_list
+                t0_asc = bool(_RE_HAS_ASCII_ALNUM.search(c_list[0][0]))
+                if bool(_RE_HAS_ASCII_ALNUM.search(c_list[1][0])) != t0_asc:
+                    return c_list
+                for idx_o in range(2, len(c_list)):
+                    if bool(_RE_HAS_ASCII_ALNUM.search(c_list[idx_o][0])) != t0_asc:
+                        out_l = list(c_list)
+                        opp = out_l.pop(idx_o)
+                        out_l.insert(1, opp)
+                        return out_l
+                return c_list
+
+            top_has_ascii = bool(_RE_HAS_ASCII_ALNUM.search(v12_cands[0][0]))
             if top_has_ascii:
-                return (v12_cands, "L2_V12_BILINGUAL_DAG", False, False)
+                # Bilingual WordPiece UER-102M Rerank: fixes `倒出Excel表格 -> 导出Excel表格`, `地铁饿口 -> 地铁E口`,
+                # `修复巴格 -> 修复bug`, `AI短句 -> AI短剧` whenever top-2 ASCII tokens are native UER WordPieces or shared!
+                used_uer_mix = False
+                can_uer_mix = (
+                    (not has_lex_edge)
+                    and (not has_backtick)
+                    and len(v12_cands) >= 2
+                    and len(v12_cands[0][0]) >= 3
+                    and self.uer_reranker is not None
+                    and hasattr(self.uer_reranker, "can_score_mixed")
+                    and self.uer_reranker.can_score_mixed([t for t, _ in v12_cands[:2]])
+                )
+                if rerank and can_uer_mix:
+                    w_mix = float(v12.wfst.uer_w_mixed) if hasattr(v12, "wfst") else 0.45
+                    fused_m = self.uer_reranker.fuse_v11_candidates(
+                        context,
+                        v12_cands,
+                        top_k=6,
+                        margin_skip=8.0,
+                        cancel_fn=cancel_fn,
+                        weight_override=w_mix,
+                    )
+                    if fused_m is None:
+                        return ([], "CANCELLED", False, True)
+                    if fused_m is not v12_cands:
+                        used_uer_mix = True
+                    v12_cands = _preserve_bilingual_slot2(fused_m)
+                rt_mix = "L2_V12_UER_BILINGUAL_DAG" if used_uer_mix else "L2_V12_BILINGUAL_DAG"
+                return (v12_cands, rt_mix, can_uer_mix, False)
 
             # Pure-ZH Compound Synergy: if Rime Lite confirms a verified full-span dictionary compound
             # (e.g. `shurufapifu` -> `输入法皮肤`, `shurufaguajian` -> `输入法挂件`), either inject it (if pruned)
@@ -1495,9 +1557,6 @@ class EngineV3:
                         ):
                             existing_map = {t: sc for t, sc in v12_cands}
                             if rc0 in existing_map:
-                                # Already in v12 beam: give a mild +1.2 dictionary-compound prior ONLY when
-                                # rc0 is already competitive with top1 (within 2.5 log-prob) so Rime never
-                                # overrides a high-confidence neural pick like `无线充电宝` vs `无限充电宝`!
                                 if rc0 != v12_cands[0][0] and (v12_cands[0][1] - existing_map[rc0]) <= 3.5:
                                     v12_cands = sorted(
                                         [(t, sc + (1.8 if t == rc0 else 0.0)) for t, sc in v12_cands],
@@ -1524,7 +1583,7 @@ class EngineV3:
                     return ([], "CANCELLED", False, True)
                 if fused is not v12_cands:
                     used_uer = True
-                v12_cands = fused
+                v12_cands = _preserve_bilingual_slot2(fused)
             rt = "L2_V12_UER_TRI_DAG" if used_uer else "L2_V12_CHARLM_DAG"
             return (v12_cands, rt, can_uer, False)
 

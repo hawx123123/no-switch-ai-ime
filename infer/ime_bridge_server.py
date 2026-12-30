@@ -434,7 +434,12 @@ class ImeBridgeServer:
     def record_commit(self, raw_input: str, chosen: str) -> None:
         if self.user_freq is not None and raw_input and chosen:
             try:
-                self.user_freq.record(raw_input.strip(), chosen.strip())
+                self.user_freq.record_choice_with_diff(
+                    raw_input.strip(),
+                    chosen.strip(),
+                    top1="",
+                    domain_lexicon=getattr(self.engine, "domain_lexicon", None),
+                )
             except Exception:
                 pass
 

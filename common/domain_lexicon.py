@@ -148,6 +148,24 @@ class DomainLexiconManager:
             self.version += 1
         return True
 
+    def remove_runtime_word(self, word: str) -> bool:
+        """Remove a forgotten personal/learned word from runtime lexicon entries."""
+        w = (word or "").strip()
+        if not w:
+            return False
+        removed = False
+        with self._lock:
+            for k in list(self._runtime.keys()):
+                before = len(self._runtime[k])
+                self._runtime[k] = [(ew, eb) for ew, eb in self._runtime[k] if ew != w and ew not in w]
+                if len(self._runtime[k]) < before:
+                    removed = True
+                if not self._runtime[k]:
+                    del self._runtime[k]
+            if removed:
+                self.version += 1
+        return removed
+
     def maybe_reload(self) -> None:
         if self.dicts_dir is None:
             return

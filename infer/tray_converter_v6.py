@@ -54,7 +54,7 @@ from common.ime_extras import (
     expand_v_and_shortcuts,
     suggest_emojis,
 )
-from common.l0_guard import VALID_PINYIN, can_segment_pinyin
+from common.l0_guard import CODE_KEYWORDS, STRONG_EN_WORDS, VALID_PINYIN, can_segment_pinyin
 from common.norm_eval import has_cjk
 from common.settings_store import SettingsStore
 from common.span_shield import restore_cli_flag_spacing, run_with_span_shield
@@ -117,6 +117,7 @@ VK_OEM_COMMA = 0xBC   # , <
 VK_OEM_MINUS = 0xBD   # - _ (main keyboard)
 VK_OEM_PERIOD = 0xBE  # . >
 VK_OEM_2 = 0xBF       # / ?
+VK_OEM_3 = 0xC0       # ` ~ (zero-Shift inline English/acronym pin inside preedit!)
 VK_OEM_4 = 0xDB       # [ {
 VK_OEM_6 = 0xDD       # ] }
 VK_OEM_7 = 0xDE       # ' "
@@ -155,15 +156,21 @@ PAGE_SIZE = 5
 _SMART_ZH_PUNCT_MAP = {",": "，", ".": "。", "?": "？", "!": "！", ";": "；", ":": "："}
 _COLON_PROTOCOL_PREFIXES = {"http", "https", "ftp", "ftps", "file", "ssh", "mailto", "ws", "wss", "c", "d", "e", "f", "g"}
 
-# Code editors, terminals & Windows system/process managers: silent zero-intercept passthrough by default
-SILENT_CODE_EXES = {
+# Developer IDEs & terminals: zero-intercept passthrough (Space/code never intercepted!),
+# non-intrusive floating bar wakes ONLY on multi-syllable Chinese pinyin (commit via Tab — zero Shift!)
+DEV_CODE_EXES = {
     "code.exe", "cursor.exe", "windsurf.exe", "pycharm64.exe", "idea64.exe",
     "webstorm64.exe", "clion64.exe", "devenv.exe", "windowsterminal.exe",
     "cmd.exe", "powershell.exe", "pwsh.exe", "mintty.exe", "alacritty.exe",
+}
+
+# Windows system/process managers: 100% silent zero-popup passthrough
+SYSTEM_SILENT_EXES = {
     "taskmgr.exe", "procexp.exe", "procexp64.exe", "processhacker.exe",
     "systeminformer.exe", "regedit.exe", "mmc.exe", "perfmon.exe",
     "resmon.exe", "msconfig.exe", "eventvwr.exe",
 }
+SILENT_CODE_EXES = DEV_CODE_EXES | SYSTEM_SILENT_EXES
 
 # CAD / Adobe / DCC apps (zero-intercept passthrough for e/l/tr/v/b; live card at >=3 letters in text boxes)
 CAD_EXES = {
@@ -818,8 +825,10 @@ def _classify_app(
     extra_cad_exes: Optional[set[str]] = None,
     extra_game_exes: Optional[set[str]] = None,
 ) -> str:
-    """Return 'code', 'cad', 'game', or 'normal'."""
-    if exe_name in SILENT_CODE_EXES:
+    """Return 'silent', 'code', 'cad', 'game', or 'normal'."""
+    if exe_name in SYSTEM_SILENT_EXES:
+        return "silent"
+    if exe_name in DEV_CODE_EXES:
         return "code"
     if exe_name in CAD_EXES or (extra_cad_exes and exe_name in extra_cad_exes):
         return "cad"
@@ -881,6 +890,8 @@ def _vk_to_char(vk: int, shift_down: bool, caps_on: bool) -> Optional[str]:
         return ":" if shift_down else ";"
     if vk == VK_OEM_2:
         return "?" if shift_down else "/"
+    if vk == VK_OEM_3:
+        return "~" if shift_down else "`"
     return None
 
 
@@ -904,12 +915,27 @@ def _has_native_text_caret(fg_hwnd: int) -> bool:
 
 def _should_show_live_popup(buf: str, app_kind: str) -> bool:
     s = buf.strip()
-    if not s or app_kind == "code":
+    if not s or app_kind == "silent":
         return False
     # Must start with an ASCII letter (prevents digits like 1/2/3/4 weapon keys or CAD coordinates 100,200 triggering!)
     if not ("a" <= s[0].lower() <= "z"):
         return False
     if len(s) < 2:
+        return False
+    if app_kind == "code":
+        # Smart IDE / Terminal Zero-Shift mode: NEVER intercept code/keywords/camelCase/flags;
+        # wake non-intrusively ONLY on clean lowercase multi-syllable Chinese pinyin (or glued pinyin+brand like `xiufubug`),
+        # commit with Tab while Space stays pure code!
+        if len(s) < 4 or (not s.islower()) or (not s.isalpha()):
+            return False
+        if s in CODE_KEYWORDS or s in STRONG_EN_WORDS:
+            return False
+        if can_segment_pinyin(s):
+            return True
+        # Allow glued Chinese+tech (`xiufubug`, `gaibug`, `daochuexcel`) where prefix>=4 is valid pinyin
+        for cut in range(4, min(len(s) - 2, 16) + 1):
+            if can_segment_pinyin(s[:cut]) and s[cut:] in ("bug", "bugs", "api", "app", "sdk", "sql", "pdf", "excel", "python", "git", "pr", "ui", "ux", "ai", "json", "yaml", "css", "html", "log", "code"):
+                return True
         return False
     if app_kind in ("cad", "game"):
         if len(s) < 3:
@@ -1079,6 +1105,8 @@ class LiveOverlayIME:
         self._buf_hwnd: int = 0
         self._buf_app: str = ""
         self._buf_app_kind: str = "normal"
+        # Per-HWND rolling 24-char committed context (fixes `context=""` hardcoding across single-space phrases!)
+        self._hwnd_ctx: Dict[int, str] = {}
         self._game_chat_open: bool = False
         self._game_chat_ts: float = 0.0
         self._game_open_vk: int = 0
@@ -1970,6 +1998,11 @@ class LiveOverlayIME:
                 ms = (time.perf_counter() - t0) * 1000
                 self.engine = eng
                 self._rime_engine = rime
+                # Rehydrate 1-Shot Span-Level learned phrases (`aiduanju -> AI短剧`) into WFST lexicon immediately!
+                try:
+                    self.user_freq.hydrate_domain_lexicon(getattr(eng, "domain_lexicon", None))
+                except Exception:
+                    pass
                 if getattr(eng, "charlm_decoder", None) is not None and any(self.fuzzy_flags.values()):
                     try:
                         eng.charlm_decoder.set_southern_fuzzy(build_southern_fuzzy_map(eng.charlm_decoder.valid_pinyin, self.fuzzy_flags))
@@ -2254,7 +2287,7 @@ class LiveOverlayIME:
                                 return _swallow()
                             with self.buf_lock:
                                 if self._buf and len(self._buf) < 90:
-                                    if self._fg_kind in ("cad", "game") and len(self._buf.strip()) <= 2:
+                                    if self._fg_kind == "code" or (self._fg_kind in ("cad", "game") and len(self._buf.strip()) <= 2):
                                         self._reset_buffer_locked(notify_hide=True)
                                     else:
                                         self._buf += " "
@@ -2270,6 +2303,7 @@ class LiveOverlayIME:
                         if vk in (VK_RETURN, VK_HOME, VK_END, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_ESCAPE):
                             with self.buf_lock:
                                 self._reset_buffer_locked(notify_hide=True)
+                                self._hwnd_ctx.pop(self._fg_hwnd, None)
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
                         if vk == VK_BACK:
@@ -2294,6 +2328,11 @@ class LiveOverlayIME:
                                         self.ev_queue.put(("HIDE", 0))
                                     if is_pe:
                                         return _swallow()
+                                else:
+                                    # Backspace past empty buffer -> trim 1 char from rolling context
+                                    prev_c = self._hwnd_ctx.get(self._fg_hwnd, "")
+                                    if prev_c:
+                                        self._hwnd_ctx[self._fg_hwnd] = prev_c[:-1]
                             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
                         caps_on = bool(user32.GetKeyState(VK_CAPITAL) & 1)
@@ -2700,11 +2739,11 @@ class LiveOverlayIME:
                     if route != "CANCELLED" and seq == self._pred_seq:
                         self.ev_queue.put(("LIVE_RESULT", (seq, core, choices, route, ms, fg_hwnd, scored_cands)))
                 elif kind == "REFINE":
-                    _, seq, core, scored_cands = job
+                    _, seq, core, scored_cands, refine_ctx = job
                     if seq != self._pred_seq or self.engine is None:
                         continue
                     fused = self.engine.rerank_pure_zh(
-                        "",
+                        refine_ctx,
                         scored_cands,
                         cancel_fn=lambda s=seq: s != self._pred_seq,
                     )
@@ -2782,7 +2821,9 @@ class LiveOverlayIME:
             return
         word = self.all_choices[choice_idx]
         core = self.cur_core.strip()
-        removed = self.user_freq.forget(core, word)
+        removed = self.user_freq.forget(
+            core, word, domain_lexicon=getattr(self.engine, "domain_lexicon", None)
+        )
         if removed:
             self.lbl_last.config(text=f"[已忘记错词] {core} ✕ {word}")
             fg = self._buf_hwnd or int(user32.GetForegroundWindow() or 0)
@@ -2819,8 +2860,10 @@ class LiveOverlayIME:
             beam = 5 if n <= 14 else 6
         else:
             beam = 6 if n <= 12 else 4
+        with self.buf_lock:
+            ctx_str = (self._hwnd_ctx.get(self._buf_hwnd, "") + self._locked_prefix)[-24:]
         res = run_with_span_shield(
-            self.engine, query_core, context="", beam_size=beam, use_cache=True, cancel_fn=cancel_fn, rerank=rerank
+            self.engine, query_core, context=ctx_str, beam_size=beam, use_cache=True, cancel_fn=cancel_fn, rerank=rerank
         )
         if res.get("cancelled"):
             return [], "CANCELLED", float(res.get("latency_ms", 0.0)), []
@@ -3085,9 +3128,11 @@ class LiveOverlayIME:
         self._refine_job = None
         if seq != self._pred_seq or self.busy or not self.popup_visible or self.selected_idx != 0:
             return
+        with self.buf_lock:
+            refine_ctx = (self._hwnd_ctx.get(self._buf_hwnd, "") + self._locked_prefix)[-24:]
         with self._worker_cond:
             if self._worker_slot is None:
-                self._worker_slot = ("REFINE", seq, core, scored_cands)
+                self._worker_slot = ("REFINE", seq, core, scored_cands, refine_ctx)
                 self._worker_cond.notify()
 
     def _on_refine_result(self, seq: int, core: str, reranked_top: List[str]):
@@ -3194,6 +3239,8 @@ class LiveOverlayIME:
         try:
             self._hide_card()
             self._commit_text_win32(full_raw, target_hwnd)
+            with self.buf_lock:
+                self._hwnd_ctx[target_hwnd] = (self._hwnd_ctx.get(target_hwnd, "") + full_raw)[-24:]
             self.lbl_last.config(text=f"[{app or 'app'} · 原文上屏] {full_raw}")
         finally:
             self.busy = False
@@ -3267,16 +3314,21 @@ class LiveOverlayIME:
             trail_en_sp = " " if (from_single_space and (not punct_suffix) and (not has_cjk(full_chosen))) else ""
             final_txt = lead_sp + full_chosen + punct_suffix + trail_en_sp
 
-            # Google Pinyin restraint: ONLY record to user_freq when user actively picked non-#1 or custom-composed a word!
-            if len(full_src) >= 2 and full_chosen != full_src and (idx_zero > 0 or bool(locked_parts)):
-                self.user_freq.record(full_src, full_chosen)
-                if locked_parts:
-                    self.user_freq.record(full_src, full_chosen)
-                    if self.engine is not None and getattr(self.engine, "domain_lexicon", None) is not None:
-                        try:
-                            self.engine.domain_lexicon.add_runtime_entry(full_chosen, full_src, bonus=3.8)
-                        except Exception:
-                            pass
+            # 1-Shot Span-Level Self-Learning:
+            # Whenever user picks a non-#1 candidate (e.g. Slot #2 `AI短剧`), composes a partial word,
+            # OR pins an inline English span with backtick (``wohenaikan`ai`duanju``), extract minimal changed
+            # spans (`aiduanju -> AI短剧`) and inject into BOTH `user_freq.json` AND live WFST `domain_lexicon`!
+            top1_cand = self.all_choices[0] if self.all_choices else ""
+            has_bt_pin = ("`" in full_src)
+            if len(full_src.replace("`", "")) >= 2 and full_chosen != full_src.replace("`", "") and (
+                idx_zero > 0 or bool(locked_parts) or has_bt_pin
+            ):
+                self.user_freq.record_choice_with_diff(
+                    full_src,
+                    full_chosen,
+                    top1=(locked_prefix + top1_cand) if top1_cand else "",
+                    domain_lexicon=getattr(self.engine, "domain_lexicon", None),
+                )
             if self.engine is not None and getattr(self.engine, "charlm_decoder", None) is not None:
                 try:
                     self.engine.charlm_decoder.reset_incremental_cache()
@@ -3295,7 +3347,13 @@ class LiveOverlayIME:
                 _send_backspaces(len(raw))
                 time.sleep(0.025)
             self._commit_text_win32(final_txt, target_hwnd)
-            tag = "自造词记住" if locked_parts else ("标点连打" if punct_suffix else ("单空格" if from_single_space else ("不删字" if was_preedit else "直通")))
+            with self.buf_lock:
+                self._hwnd_ctx[target_hwnd] = (self._hwnd_ctx.get(target_hwnd, "") + full_chosen + punct_suffix)[-24:]
+                if len(self._hwnd_ctx) > 32:
+                    oldest_k = next(iter(self._hwnd_ctx))
+                    if oldest_k != target_hwnd:
+                        self._hwnd_ctx.pop(oldest_k, None)
+            tag = "反引号直出" if has_bt_pin else ("自造词记住" if locked_parts else ("标点连打" if punct_suffix else ("单空格" if from_single_space else ("不删字" if was_preedit else "直通"))))
             self.lbl_last.config(text=f"[{app or 'app'} · {tag} · {self.cur_ms:.0f}ms] {full_src}  →  {full_chosen}{punct_suffix}")
         finally:
             self.busy = False
