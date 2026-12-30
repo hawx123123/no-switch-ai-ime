@@ -190,23 +190,23 @@ GAME_SUBSTRS = (
     "steamapps\\common", "epic games\\", "wegamelauncher", "riot games\\", "xboxgames\\",
 )
 
-# Palette
-BG_APP = "#14181B"
-BG_PANEL = "#1C2126"
-BG_INPUT = "#121619"
-BG_CARD = "#1F2428"
-BORDER_CARD = "#333B42"
-PILL_AI = "#73CBB9"
-PILL_AI_TEXT = "#111C1A"
-PILL_AI_NUM = "#2A584F"
-PILL_AI_BADGE_RIM = "#244D45"
-PILL_EN = "#3B4C5E"
-PILL_EN_TEXT = "#EAF2F8"
-PILL_UNSEL = "#2A3036"
-PILL_HOVER = "#2B333A"
-TXT_MAIN = "#E8EEF3"
-TXT_MUTED = "#8A949E"
-TXT_DIM = "#6F7A84"
+# Classic Google Pinyin Light White Palette (crisp white card + Google Blue #1A73E8 + clean ink #202124)
+BG_APP = "#F8F9FA"
+BG_PANEL = "#FFFFFF"
+BG_INPUT = "#FFFFFF"
+BG_CARD = "#FFFFFF"
+BORDER_CARD = "#D2DAE2"
+PILL_AI = "#1A73E8"
+PILL_AI_TEXT = "#FFFFFF"
+PILL_AI_NUM = "#D2E3FC"
+PILL_AI_BADGE_RIM = "#1557B0"
+PILL_EN = "#E8F0FE"
+PILL_EN_TEXT = "#1967D2"
+PILL_UNSEL = "#F1F3F4"
+PILL_HOVER = "#E8F0FE"
+TXT_MAIN = "#202124"
+TXT_MUTED = "#5F6368"
+TXT_DIM = "#80868B"
 
 # Human-readable option maps for Settings UI (Google Pinyin restraint)
 COMMIT_OPTIONS = [
@@ -938,7 +938,7 @@ def _apply_win11_noactivate_rounded(win: tk.Toplevel, show: bool = False):
                 ctypes.byref(pref),
                 ctypes.sizeof(pref),
             )
-            bcol = ctypes.c_uint32(0x00484036)
+            bcol = ctypes.c_uint32(0x00E4D8CC)  # COLORREF BGR for crisp light cool-gray border #CCD8E4
             dwmapi.DwmSetWindowAttribute(
                 wintypes.HWND(target),
                 wintypes.DWORD(DWMWA_BORDER_COLOR),
@@ -1241,7 +1241,7 @@ class LiveOverlayIME:
         )
         self.btn_tab_keys.pack(side="left")
 
-        self.lbl_state = tk.Label(outer, text=f"⏳ 正在加载并预热 流韵 FluxIME {self._ver_tag} 本地纯 CPU 引擎...", fg="#F0C674", bg=BG_APP, font=("Microsoft YaHei UI", 9))
+        self.lbl_state = tk.Label(outer, text=f"⏳ 正在加载并预热 流韵 FluxIME {self._ver_tag} 本地纯 CPU 引擎...", fg="#B06000", bg=BG_APP, font=("Microsoft YaHei UI", 9))
         self.lbl_state.pack(anchor="w", pady=(0, 8))
 
         # Container for Tab pages
@@ -1288,12 +1288,12 @@ class LiveOverlayIME:
 
         tk.Button(
             top_bar, text="去改快捷键 →", command=lambda: self._switch_tab("keys"),
-            bg="#263038", fg=PILL_AI, relief="flat", padx=10, pady=2,
+            bg="#E8F0FE", fg=PILL_AI, relief="flat", padx=10, pady=2,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right")
         self.btn_game_mode = tk.Button(
             top_bar, text="🎮 一键游戏无注入模式 (Ctrl+Alt+G)", command=self._toggle_game_mode,
-            bg="#263038", fg="#F0C674", relief="flat", padx=10, pady=2,
+            bg="#FEF7E0", fg="#B06000", relief="flat", padx=10, pady=2,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         )
         self.btn_game_mode.pack(side="right", padx=(0, 8))
@@ -1305,7 +1305,7 @@ class LiveOverlayIME:
         )
         self.lbl_summary.pack(fill="x")
 
-        self.lbl_diag = tk.Label(parent, text="监听状态：初始化中...", fg="#7EE787", bg=BG_APP, font=("Consolas", 9))
+        self.lbl_diag = tk.Label(parent, text="监听状态：初始化中...", fg="#137333", bg=BG_APP, font=("Consolas", 9))
         self.lbl_diag.pack(anchor="w", pady=(10, 4))
 
         btm = tk.Frame(parent, bg=BG_APP)
@@ -1315,22 +1315,22 @@ class LiveOverlayIME:
 
         tk.Button(
             btm, text="彻底退出", command=self._on_close,
-            bg="#4A2226", fg="#FF9B9B", relief="flat", padx=9, pady=3,
+            bg="#FCE8E6", fg="#C5221F", relief="flat", padx=9, pady=3,
             font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
         ).pack(side="right")
         tk.Button(
             btm, text="隐藏到托盘", command=self._hide_to_tray,
-            bg="#1E3A36", fg=PILL_AI, relief="flat", padx=9, pady=3,
+            bg="#E8F0FE", fg=PILL_AI, relief="flat", padx=9, pady=3,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right", padx=(0, 6))
         tk.Button(
             btm, text="打开专项词库", command=self._open_dicts_dir,
-            bg="#283038", fg="#7EE787", relief="flat", padx=9, pady=3,
+            bg="#E6F4EA", fg="#137333", relief="flat", padx=9, pady=3,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right", padx=(0, 6))
         tk.Button(
             btm, text="打开热词本", command=self._open_user_dict,
-            bg="#283038", fg=TXT_MAIN, relief="flat", padx=9, pady=3,
+            bg="#F1F3F4", fg=TXT_MAIN, relief="flat", padx=9, pady=3,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right", padx=(0, 6))
 
@@ -1353,7 +1353,7 @@ class LiveOverlayIME:
         ).pack(side="left", padx=(4, 8))
         tk.Button(
             qbar, text="+ 加入个人词库", command=self._quick_add_dict_word,
-            bg="#1E3A36", fg=PILL_AI, relief="flat", padx=10, pady=2,
+            bg="#E8F0FE", fg=PILL_AI, relief="flat", padx=10, pady=2,
             font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
         ).pack(side="left")
         self.lbl_qdict_info = tk.Label(qbar, text="例：流韵输入法 / liuyunshurufa", fg=TXT_DIM, bg=BG_PANEL, font=("Microsoft YaHei UI", 8))
@@ -1424,11 +1424,11 @@ class LiveOverlayIME:
             labels = [lbl for _, lbl in choices]
             om = tk.OptionMenu(box, var, *labels)
             om.config(
-                bg="#262E35", fg=TXT_MAIN, activebackground="#323D46", activeforeground=PILL_AI,
+                bg="#F1F3F4", fg=TXT_MAIN, activebackground="#E8F0FE", activeforeground=PILL_AI,
                 highlightthickness=1, highlightbackground=BORDER_CARD, relief="flat",
                 font=("Microsoft YaHei UI", 9), width=34, anchor="w",
             )
-            om["menu"].config(bg="#222930", fg=TXT_MAIN, activebackground=PILL_AI, activeforeground=PILL_AI_TEXT)
+            om["menu"].config(bg="#FFFFFF", fg=TXT_MAIN, activebackground=PILL_AI, activeforeground=PILL_AI_TEXT)
             om.grid(row=row_idx, column=1, sticky="w", pady=5)
 
         _add_option_row(0, "首选上屏键：", self.var_commit, COMMIT_OPTIONS)
@@ -1520,7 +1520,7 @@ class LiveOverlayIME:
         ).pack(side="right")
         tk.Button(
             act, text="恢复默认", command=self._reset_keys_tab,
-            bg="#2A323A", fg=TXT_MAIN, relief="flat", padx=10, pady=4,
+            bg="#F1F3F4", fg=TXT_MAIN, relief="flat", padx=10, pady=4,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side="right", padx=(0, 8))
 
@@ -1716,34 +1716,35 @@ class LiveOverlayIME:
             self._canvas_wh = (total_w, total_h)
 
         # Double-buffered atomic tag swap: draw complete new frame ON TOP of previous frame, then delete old -> NEVER blank!
-        c.create_rectangle(0, 0, total_w, total_h, fill=BG_CARD, outline="", tags=("cur_f",))
+        # Crisp Classic Google Pinyin pure-white card with subtle 1px border
+        c.create_rectangle(0, 0, total_w, total_h, fill=BG_CARD, outline=BORDER_CARD, width=1, tags=("cur_f",))
 
-        # ---- Row 1: Preedit Pinyin + Subtle Page Controls (< 1/N >) ----
+        # ---- Row 1: Classic Google Blue Preedit Pinyin + Subtle Page Controls (< 1/N >) ----
         cy1 = y_row1 + row1_h / 2.0
         c.create_text(
             pad_x, cy1, text=disp_core, anchor="w",
-            fill=(PILL_AI if self._locked_prefix else TXT_MUTED),
+            fill=PILL_AI,
             font=self.f_pinyin, tags=("cur_f",),
         )
         if total_pages > 1:
             rx = total_w - pad_x
             nxt_hov = (self.hover_action == ("page", 1))
-            nxt_col = PILL_AI if (page_idx + 1 < total_pages and nxt_hov) else (TXT_MAIN if page_idx + 1 < total_pages else "#434C54")
+            nxt_col = PILL_AI if (page_idx + 1 < total_pages and nxt_hov) else (TXT_MUTED if page_idx + 1 < total_pages else "#BDC1C6")
             c.create_text(rx, cy1, text="›", anchor="e", fill=nxt_col, font=("Segoe UI", 11, "bold"), tags=("cur_f",))
             self._hit_boxes.append(("page", 1, rx - 15, y_row1 - 2, rx + 4, y_row1 + row1_h + 2))
             rx -= 14
             c.create_text(rx, cy1, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page, tags=("cur_f",))
             rx -= w_page + 6
             prv_hov = (self.hover_action == ("page", -1))
-            prv_col = PILL_AI if (page_idx > 0 and prv_hov) else (TXT_MAIN if page_idx > 0 else "#434C54")
+            prv_col = PILL_AI if (page_idx > 0 and prv_hov) else (TXT_MUTED if page_idx > 0 else "#BDC1C6")
             c.create_text(rx, cy1, text="‹", anchor="e", fill=prv_col, font=("Segoe UI", 11, "bold"), tags=("cur_f",))
             self._hit_boxes.append(("page", -1, rx - 15, y_row1 - 2, rx + 4, y_row1 + row1_h + 2))
         else:
             c.create_text(total_w - pad_x, cy1, text=page_str, anchor="e", fill=TXT_DIM, font=self.f_page, tags=("cur_f",))
 
-        # Subtle hairline divider
+        # Subtle Google Material hairline divider
         div_y = y_row1 + row1_h + 2
-        c.create_line(pad_x, div_y, total_w - pad_x, div_y, fill="#2A3138", width=1, tags=("cur_f",))
+        c.create_line(pad_x, div_y, total_w - pad_x, div_y, fill="#E8EAED", width=1, tags=("cur_f",))
 
         # ---- Row 2: Single Horizontal Row of 1..5 Candidates ----
         ry1, ry2 = y_row2, y_row2 + pill_h
@@ -1757,7 +1758,7 @@ class LiveOverlayIME:
             is_en_item = (self.cur_route == "L0_EN_LOCK" and g_idx == 0) or (not has_cjk(txt))
             if is_sel:
                 pbg = PILL_EN if is_en_item else PILL_AI
-                nf = "#C7D8E8" if is_en_item else PILL_AI_NUM
+                nf = "#5F6368" if is_en_item else PILL_AI_NUM
                 tf = PILL_EN_TEXT if is_en_item else PILL_AI_TEXT
                 ri = _draw_round_rect(c, ix, ry1, ix + bw, ry2, 7, fill=pbg, outline="")
                 c.addtag_withtag("cur_f", ri)
@@ -1930,7 +1931,7 @@ class LiveOverlayIME:
         w = self.var_qword.get().strip()
         py = self.var_qpy.get().strip().lower()
         if len(w) < 2:
-            self.lbl_qdict_info.config(text="请输入至少 2 字词条", fg="#F0C674")
+            self.lbl_qdict_info.config(text="请输入至少 2 字词条", fg="#B06000")
             return
         d = APP_DIR / "dicts"
         d.mkdir(parents=True, exist_ok=True)
@@ -1942,13 +1943,13 @@ class LiveOverlayIME:
             if self.engine is not None and getattr(self.engine, "domain_lexicon", None) is not None:
                 self.engine.domain_lexicon.reload(force=True)
                 cnt = self.engine.domain_lexicon.total_entries
-                self.lbl_qdict_info.config(text=f"✅ 已添加「{w}」(当前共 {cnt} 条)", fg="#7EE787")
+                self.lbl_qdict_info.config(text=f"✅ 已添加「{w}」(当前共 {cnt} 条)", fg="#137333")
             else:
-                self.lbl_qdict_info.config(text=f"✅ 已写入 personal_quick.txt：「{w}」", fg="#7EE787")
+                self.lbl_qdict_info.config(text=f"✅ 已写入 personal_quick.txt：「{w}」", fg="#137333")
             self.var_qword.set("")
             self.var_qpy.set("")
         except Exception as e:
-            self.lbl_qdict_info.config(text=f"写入失败: {e}", fg="#FF9B9B")
+            self.lbl_qdict_info.config(text=f"写入失败: {e}", fg="#C5221F")
 
     def _open_user_dict(self):
         p = APP_DIR / "user_dict.json"
@@ -2455,10 +2456,10 @@ class LiveOverlayIME:
             except Exception:
                 pass
             if hasattr(self, "btn_game_mode"):
-                self.btn_game_mode.config(text="🎮 游戏无注入模式：已开启 (按 Ctrl+Alt+G 退出)", bg="#4A3818", fg="#FFD580")
+                self.btn_game_mode.config(text="🎮 游戏无注入模式：已开启 (按 Ctrl+Alt+G 退出)", bg="#FDE293", fg="#8A4B00")
         else:
             if hasattr(self, "btn_game_mode"):
-                self.btn_game_mode.config(text="🎮 一键游戏无注入模式 (Ctrl+Alt+G)", bg="#263038", fg="#F0C674")
+                self.btn_game_mode.config(text="🎮 一键游戏无注入模式 (Ctrl+Alt+G)", bg="#FEF7E0", fg="#B06000")
         self._sync_tray_state()
         self._log(f"GAME_OVERRIDE_MODE={self.game_override_mode}")
 
@@ -2568,7 +2569,7 @@ class LiveOverlayIME:
                             text=f"✅ 流韵 FluxIME {self._ver_tag} ({rime_tag}{uer_tag}{br_tag}) 就绪 ({ms:.0f}ms | 0MB显存)", fg=PILL_AI
                         )
                     elif ev == "ENGINE_ERROR":
-                        self.lbl_state.config(text=f"❌ 引擎加载失败：{arg}", fg="#FF9B9B")
+                        self.lbl_state.config(text=f"❌ 引擎加载失败：{arg}", fg="#C5221F")
                     elif ev == "LIVE_RESULT":
                         seq, core, choices, route, ms, fg_hwnd, scored_cands = arg
                         self._on_live_result(seq, core, choices, route, ms, fg_hwnd, scored_cands)
@@ -2920,24 +2921,36 @@ class LiveOverlayIME:
                         s2_chars, _ = self._rime_engine.decode_pinyin_all(syls_c[1], limit=70)
                         s1_set = {c for c in s1_chars if len(c) == 1}
                         s2_set = {c for c in s2_chars if len(c) == 1}
-                        rime_2char = [rc for rc in rime_all if rc and len(rc) == 2]
-                        rime_2set = set(rime_2char)
+                        # Strict exact-2-syllable check eliminates Rime prefix leaks (`xihuan`->`西湖`, `gonglue`->`公路`)
+                        # and neural homophone leaks (`bupian`->`不便`, `shuru`->`淑女`)!
+                        rime_2char = [rc for rc in rime_all if rc and len(rc) == 2 and (rc[0] in s1_set) and (rc[1] in s2_set)]
 
                         def _is_valid_2syl(w: str) -> bool:
-                            if w in rime_2set:
-                                return True
                             return len(w) == 2 and (w[0] in s1_set) and (w[1] in s2_set)
+
+                        wr = getattr(self.engine, "word_ranker", None)
+                        wf_2 = wr.lookup(syls_c, limit=12) if wr is not None else []
+                        wf_2_high = [w for w, wt in wf_2 if wt >= 100]
+                        wf_2_low = [w for w, wt in wf_2 if wt < 100]
+                        neural_top1 = next((nc for nc in cands if nc and _is_valid_2syl(nc)), None)
 
                         clean_2: List[str] = []
                         seen_2 = set()
-                        for nc in cands:
-                            if nc and _is_valid_2syl(nc) and nc not in seen_2:
-                                seen_2.add(nc)
-                                clean_2.append(nc)
-                        for rw in rime_2char[:14]:
-                            if rw not in seen_2:
-                                seen_2.add(rw)
-                                clean_2.append(rw)
+                        # Tier 1: High-frequency verified dictionary words (Wanxiang CC-BY-4.0 + THUOCL: `够好`, `候选`, `没事`, `优化`, `攻略`)
+                        for w in wf_2_high:
+                            if w not in seen_2:
+                                seen_2.add(w)
+                                clean_2.append(w)
+                        # Tier 2: At most ONE neural Top-1 novel compositional word (`zuka`->`租卡`), ZERO neural #2..#5 junk!
+                        if neural_top1 and neural_top1 not in seen_2:
+                            seen_2.add(neural_top1)
+                            clean_2.append(neural_top1)
+                        # Tier 3: Remaining lower-freq dictionary words + exact-pronunciation Rime 2-char words
+                        for w in wf_2_low + rime_2char[:14]:
+                            if w not in seen_2:
+                                seen_2.add(w)
+                                clean_2.append(w)
+                        # Tier 4: First-syllable 70 single characters for flexible composition
                         for fc in s1_chars[:70]:
                             if fc and len(fc) == 1 and fc not in seen_2:
                                 seen_2.add(fc)
@@ -2955,6 +2968,27 @@ class LiveOverlayIME:
                         merged = clean_2
 
                     else:
+                        # For 3-4 syllable pure-Chinese standalone words (`houxuanci`->`候选词`, `youxianji`->`优先级`,
+                        # `shurufa`->`输入法`, `xingjiabi`->`性价比`), promote verified exact-syllable dictionary words to head!
+                        wr = getattr(self.engine, "word_ranker", None)
+                        if (
+                            wr is not None
+                            and len(syls_c) in (3, 4)
+                            and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_PARTIAL_JP", "L2_V12_FUZZY_DAG")
+                        ):
+                            wf_34 = wr.lookup(syls_c, limit=6)
+                            if wf_34:
+                                promoted = [w for w, _ in wf_34]
+                                new_m: List[str] = []
+                                seen_p = set()
+                                for w in promoted + merged:
+                                    if w and w not in seen_p:
+                                        seen_p.add(w)
+                                        new_m.append(w)
+                                merged = new_m
+                                seen2 = seen_p
+                                # Prevent async Stage-2 UER from demoting an exact verified dictionary term (e.g. `优先级`, `候选词`)
+                                scored_cands = []
                         for rc in rime_all:
                             if rc and rc not in seen2:
                                 seen2.add(rc)
@@ -3481,6 +3515,33 @@ def main():
 
         r6 = eng.predict("womingtianzaoshangfeixianchuchai", context="", beam_size=4, use_cache=False, cancel_fn=lambda: True)
         assert r6.get("cancelled") is True, f"Expected cooperative BeamCancel preemption, got {r6}"
+
+        # 2-4 syllable high-frequency dictionary priority checks (Wanxiang CC-BY-4.0 + THUOCL):
+        wr = getattr(eng, "word_ranker", None)
+        assert wr is not None and wr.available, "Expected assets/word_freq_zh.sqlite loaded!"
+        assert wr.lookup(["gou", "hao"], limit=3)[0][0] == "够好", wr.lookup(["gou", "hao"], limit=3)
+        assert wr.lookup(["hou", "xuan"], limit=3)[0][0] == "候选", wr.lookup(["hou", "xuan"], limit=3)
+        assert wr.lookup(["hou", "xuan", "ci"], limit=3)[0][0] == "候选词", wr.lookup(["hou", "xuan", "ci"], limit=3)
+        assert wr.lookup(["you", "xian", "ji"], limit=3)[0][0] == "优先级", wr.lookup(["you", "xian", "ji"], limit=3)
+        assert wr.lookup(["mei", "shi"], limit=3)[0][0] == "没事", wr.lookup(["mei", "shi"], limit=3)
+        assert wr.lookup(["you", "hua"], limit=3)[0][0] == "优化", wr.lookup(["you", "hua"], limit=3)
+        assert wr.lookup(["gong", "lue"], limit=3)[0][0] == "攻略", wr.lookup(["gong", "lue"], limit=3)
+
+        # Verify end-to-end ImeBridgeServer 2-4 syllable ranking (exact same priority as tray & TSF shell!)
+        _br = ImeBridgeServer(eng, en_pred=ep)
+        for _py_q, _exp_top1 in (
+            ("gouhao", "够好"),
+            ("houxuan", "候选"),
+            ("houxuanci", "候选词"),
+            ("youxianji", "优先级"),
+            ("meishi", "没事"),
+            ("youhua", "优化"),
+            ("gonglue", "攻略"),
+            ("diannao", "电脑"),
+            ("zuka", "租卡"),
+        ):
+            _, _bcands, _ = _br.predict_candidates(_py_q)
+            assert _bcands and _bcands[0] == _exp_top1, f"Expected {_py_q} -> #1 {_exp_top1}, got {_bcands[:5]}"
         if rime is not None:
             rime.close()
 

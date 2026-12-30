@@ -293,24 +293,30 @@ class ImeBridgeServer:
                         s2_chars, _ = rime_eng.decode_pinyin_all(syls_c[1], limit=70)
                         s1_set = {c for c in s1_chars if len(c) == 1}
                         s2_set = {c for c in s2_chars if len(c) == 1}
-                        rime_2char = [rc for rc in rime_all if rc and len(rc) == 2]
-                        rime_2set = set(rime_2char)
+                        rime_2char = [rc for rc in rime_all if rc and len(rc) == 2 and (rc[0] in s1_set) and (rc[1] in s2_set)]
 
                         def _is_valid_2syl(w: str) -> bool:
-                            if w in rime_2set:
-                                return True
                             return len(w) == 2 and (w[0] in s1_set) and (w[1] in s2_set)
+
+                        wr = getattr(self.engine, "word_ranker", None)
+                        wf_2 = wr.lookup(syls_c, limit=12) if wr is not None else []
+                        wf_2_high = [w for w, wt in wf_2 if wt >= 100]
+                        wf_2_low = [w for w, wt in wf_2 if wt < 100]
+                        neural_top1 = next((nc for nc in cands if nc and _is_valid_2syl(nc)), None)
 
                         clean_2: List[str] = []
                         seen_2 = set()
-                        for nc in cands:
-                            if nc and _is_valid_2syl(nc) and nc not in seen_2:
-                                seen_2.add(nc)
-                                clean_2.append(nc)
-                        for rw in rime_2char[:14]:
-                            if rw not in seen_2:
-                                seen_2.add(rw)
-                                clean_2.append(rw)
+                        for w in wf_2_high:
+                            if w not in seen_2:
+                                seen_2.add(w)
+                                clean_2.append(w)
+                        if neural_top1 and neural_top1 not in seen_2:
+                            seen_2.add(neural_top1)
+                            clean_2.append(neural_top1)
+                        for w in wf_2_low + rime_2char[:14]:
+                            if w not in seen_2:
+                                seen_2.add(w)
+                                clean_2.append(w)
                         for fc in s1_chars[:70]:
                             if fc and len(fc) == 1 and fc not in seen_2:
                                 seen_2.add(fc)
@@ -327,6 +333,22 @@ class ImeBridgeServer:
                             clean_2.append(core)
                         cands = clean_2
                     else:
+                        wr = getattr(self.engine, "word_ranker", None)
+                        if (
+                            wr is not None
+                            and len(syls_c) in (3, 4)
+                            and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_PARTIAL_JP", "L2_V12_FUZZY_DAG")
+                        ):
+                            wf_34 = wr.lookup(syls_c, limit=6)
+                            if wf_34:
+                                promoted = [w for w, _ in wf_34]
+                                new_c: List[str] = []
+                                seen_p = set()
+                                for w in promoted + cands:
+                                    if w and w not in seen_p:
+                                        seen_p.add(w)
+                                        new_c.append(w)
+                                cands = new_c
                         seen_m = set(cands)
                         for rc in rime_all:
                             if rc and rc not in seen_m:

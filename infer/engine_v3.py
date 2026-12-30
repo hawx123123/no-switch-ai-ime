@@ -23,6 +23,7 @@ from common.cased_wp import CasedWordPieceTokenizer
 from common.domain_lexicon import DomainLexiconManager
 from common.en_complete import EnglishWordPredictor
 from common.jianpin_index import JianpinIdiomPoetryIndex
+from common.zh_word_ranker import ZhWordFreqRanker
 from common.l0_guard import CODE_KEYWORDS, STRONG_EN_WORDS, check_l0_passthrough
 from common.norm_eval import is_hallucination
 from common.tokenizers import BOS_ID, EOS_ID, DecoderTokenizer, EncoderTokenizer
@@ -429,6 +430,20 @@ class EngineV3:
                     except Exception:
                         self.jianpin_index = None
                     break
+        self.word_ranker: Optional[ZhWordFreqRanker] = None
+        for cand_wf in (
+            self.onnx_dir / "word_freq_zh.sqlite",
+            self.onnx_dir.parent / "assets" / "word_freq_zh.sqlite",
+            Path(__file__).resolve().parents[1] / "assets" / "word_freq_zh.sqlite",
+        ):
+            if cand_wf.exists():
+                try:
+                    wr = ZhWordFreqRanker(cand_wf)
+                    if wr.available:
+                        self.word_ranker = wr
+                        break
+                except Exception:
+                    self.word_ranker = None
         self.domain_lexicon = domain_lexicon
         if self.domain_lexicon is None:
             for cand_dicts in (
