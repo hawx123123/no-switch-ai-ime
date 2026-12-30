@@ -78,6 +78,9 @@ def _log_softmax(x: np.ndarray) -> np.ndarray:
 
 _ZH_PUNCT_MAP = {",": "，", ".": "。", "?": "？", "!": "！", ";": "；", ":": "："}
 _RE_ZH_CLAUSE_SPLIT = re.compile(r"([,\.\?!;:])")
+_RE_V12_CLAUSE_SPLIT = re.compile(r"((?<!\d),(?!\d)|[;?!，；？！。]+|\.(?=\s|$))")
+_RE_HAS_ASCII_ALNUM = re.compile(r"[A-Za-z0-9]")
+_RE_CLI_OR_CODE_SIG = re.compile(r"(--|[\\/\_\=\$\{\}\(\)\[\]\<\>\|\&\`\@\#\*\+\~\^])")
 
 # Curated display casing for high-frequency glued English/tech/brand terms embedded in Chinese pinyin
 # (e.g. `xiufubug` -> `修复 bug`, `kanpdf` -> `看 PDF`, `woyongpythonxiedaima` -> `我用 Python 写代码`)
@@ -448,6 +451,7 @@ class EngineV3:
                 self.onnx_dir, num_threads=num_threads, lexicon=self.domain_lexicon
             )
             self.charlm_decoder = self.v12_decoder
+            self.uer_reranker = None
             self.enc_sess = None
             self.dec_sess = None
             self.rerank_sess = None
@@ -457,7 +461,30 @@ class EngineV3:
             self.warmup()
             return
 
+        # Flagship v12.2 Bilingual Tri-Engine: auto-load unified bilingual v12.0 (87 MB, 12,288 ZH+EN vocab) FIRST!
+        # Fall back to legacy pure-ZH v11 CharLM ONLY when `onnx_v12_unified` is not present.
         self.charlm_decoder = charlm_decoder
+        if self.charlm_decoder is None and enable_charlm and V12UnifiedDecoder is not None:
+            for cand_v12 in (
+                self.onnx_dir.parent / "onnx_v12_unified",
+                self.onnx_dir / "onnx_v12_unified",
+                Path(__file__).resolve().parents[1] / "onnx_v12_unified",
+            ):
+                if (
+                    (cand_v12 / "v12_unified_config.json").exists()
+                    and (cand_v12 / "v12_unified_vocab_12288.json").exists()
+                    and ((cand_v12 / "v12_unified_int8.onnx").exists() or (cand_v12 / "v12_unified_fp32.onnx").exists())
+                ):
+                    try:
+                        self.v12_decoder = V12UnifiedDecoder(
+                            cand_v12, num_threads=num_threads, lexicon=self.domain_lexicon
+                        )
+                        self.charlm_decoder = self.v12_decoder
+                    except Exception:
+                        self.v12_decoder = None
+                        self.charlm_decoder = None
+                    break
+
         if self.charlm_decoder is None and enable_charlm and V11CharLMPinyinDecoder is not None:
             for cand_clm in (
                 self.onnx_dir.parent / "onnx_v11_charlm",
@@ -544,8 +571,10 @@ class EngineV3:
     def warmup(self) -> None:
         # Warm ALL loaded engines so there is ZERO cold-start spike on the user's first pure-ZH OR mixed sentence!
         self.predict("nihao", context="", beam_size=1, use_cache=False, rerank=False)
+        if self.v12_decoder is not None:
+            self.predict("woyongpyth", context="", beam_size=1, use_cache=False, rerank=False)
         if not self.is_v12 and self.enc_sess is not None:
-            self.predict("xiu fu bug", context="", beam_size=1, use_cache=False, rerank=False)
+            self.predict("zuo  ti  an", context="", beam_size=1, use_cache=False, rerank=False)
         if self.uer_reranker is not None:
             try:
                 self.uer_reranker.score_candidates("", ["你好世界", "你好事件"])
@@ -792,9 +821,22 @@ class EngineV3:
         # 1. L0 Fast Guard (< 1ms)
         locked, reason = check_l0_passthrough(raw_input, context=context)
         if locked:
+            cands_l0 = [raw_input]
+            raw_st = raw_input.strip()
+            if (
+                self.en_pred is not None
+                and " " not in raw_st
+                and raw_st.isascii()
+                and raw_st.isalpha()
+                and 3 <= len(raw_st) <= 16
+            ):
+                en_hits_l0 = self.en_pred.predict_word(raw_st, limit=4)
+                for w in en_hits_l0:
+                    if w != raw_input and w not in cands_l0:
+                        cands_l0.append(w)
             res = {
                 "pred": raw_input,
-                "candidates": [raw_input],
+                "candidates": cands_l0,
                 "route": "L0_EN_LOCK",
                 "reason": reason,
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -884,6 +926,7 @@ class EngineV3:
                 context=context,
                 beam_size=bs,
                 use_incremental=True,
+                en_pred=self.en_pred,
                 cancel_fn=cancel_fn,
             )
             if cancel_fn is not None and cancel_fn():
@@ -916,9 +959,38 @@ class EngineV3:
                 self._put_cache(cache_key, res)
             return res
 
-        # 1.8 Dual-Track v11/v12 CharLM Pure-ZH, Punctuated-ZH, Surgical-Fuzzy & Partial-Jianpin Route (ZERO .gram!)
-        # Keep double-space noisy/typo streams on typo-tolerant v9.0-4L; route clean/punctuated/1-edit pinyin to CharLM!
-        if self.charlm_decoder is not None and ("  " not in raw_input):
+        # 1.7 Flagship v12.2 Bilingual Tri-Engine Front-Door (`v12.0 Unified Dual-Lane` + `UER-102M pure-ZH` + `v9.0` fallback)
+        # Replaces fragile pure-ZH v11 + regex slicing with ONE unified 12,288 ZH+EN neural DAG that natively scores:
+        #   - Pure Chinese full pinyin + multi-clause punctuation + UER-102M Stage-2 semantic reranking
+        #   - Glued & spaced ZH+EN (`xiufubug`, `qingshuruvipmima`, `xiegepythondaima`, `wo hen ai yong ai xie daima`)
+        #   - Single-letter A-Z mixed (`woyaoquditieekou` -> `我要去地铁E口`, `ditieakou/bkou/ckou/dkou`, `B站`, `A座`, `X光`)
+        #   - Glued & spaced trailing English prefix prediction (`woxianghestarb`, `woyongpyth`, `woyongcurs`, `dakaifigm`)
+        #   - 1-edit pure-ZH typos (`jintain`, `zhogguo`) & partial jianpin (`wojtqchifan`, `nihaowsm`)
+        # Heavy double-space noise, CLI flags, code snippets, and unsegmented multi-typos fall cleanly through to v9.0-4L!
+        if (
+            self.v12_decoder is not None
+            and (not self.is_v12)
+            and ("  " not in raw_input)
+            and (4 <= len(norm_in) <= 160)
+            and (not _RE_CLI_OR_CODE_SIG.search(norm_in))
+        ):
+            v12_out = self._try_v12_bilingual_tri_route(
+                raw_input=raw_input,
+                norm_in=norm_in,
+                context=context,
+                bs=bs,
+                rerank=rerank,
+                jp_secondary=jp_secondary,
+                cancel_fn=cancel_fn,
+                t0=t0,
+            )
+            if v12_out is not None:
+                if use_cache and not v12_out.get("cancelled"):
+                    self._put_cache(cache_key, v12_out)
+                return v12_out
+
+        # 1.8 Legacy Dual-Track v11 CharLM Fallback (ONLY runs if `onnx_v12_unified` is absent!)
+        if self.charlm_decoder is not None and self.v12_decoder is None and ("  " not in raw_input):
             clm_kind = _classify_charlm_route(norm_in, self.charlm_decoder, self.en_pred)
             if clm_kind == "GLUED_EN_PREFIX":
                 sp_p = _find_glued_en_prefix_split(norm_in, self.charlm_decoder.valid_pinyin, self.en_pred)
@@ -1291,6 +1363,268 @@ class EngineV3:
         if use_cache:
             self._put_cache(cache_key, res)
         return res
+
+    def _decode_v12_tri_clause(
+        self,
+        clause: str,
+        context: str,
+        bs: int,
+        rerank: bool,
+        use_incremental: bool,
+        cancel_fn,
+    ) -> Optional[Tuple[List[Tuple[str, float]], str, bool, bool]]:
+        """Decode one punctuation-free clause via v12.0 Unified Dual-Lane DAG (+ optional UER-102M on pure-ZH ONLY).
+        Returns `(scored_cands, route_tag, expose_uer_scored, was_cancelled)` or `None` to fall through to v9.0-4L."""
+        v12 = self.v12_decoder
+        if v12 is None:
+            return None
+        cl = clause.strip()
+        if not cl or len(cl) < 2:
+            return None
+        # Skip 1-syllable pure lowercase pinyin (`zu`, `zhi`, `ni`, `e`) so Rime 105-char recall + v9 stay crisp
+        if cl.islower() and cl.isalpha() and cl in v12.valid_pinyin:
+            return None
+        # Guard against multi-word pure English collision phrases (`he can fan`), but NEVER block Chinese apostrophe pinyin (`xi'an fang'an`)!
+        ws_pts = [p for p in re.split(r"[\s']+", cl.lower()) if p]
+        if ("'" not in cl) and len(ws_pts) >= 2 and all(p.isalpha() and _looks_english_token(p) for p in ws_pts) and cl.islower():
+            return None
+
+        tot_l, edges = v12._build_dual_lane_edges(
+            cl, allow_en_lane=True, allow_fuzzy=False, use_lexicon=True, en_pred=self.en_pred
+        )
+        if tot_l <= 0 or not edges or not edges[0]:
+            return None
+
+        # Non-full positions that do NOT share a node with a full/forced edge (ignores C/出 competition edges!)
+        non_full_pos = [
+            (pos, nxt_p, syl)
+            for pos, row in enumerate(edges)
+            for nxt_p, syl, is_f, _, fids in row
+            if (not is_f) and (fids is None) and not any(e[2] or e[4] is not None for e in row)
+        ]
+
+        # Check if user's custom lexicon matched inside this clause (skip UER overwrite if so)
+        has_lex_edge = False
+        if self.domain_lexicon is not None and getattr(self.domain_lexicon, "has_entries", False):
+            compact_cl = re.sub(r"[\s']+", "", cl.lower())
+            for pos in range(max(0, len(compact_cl) - 2)):
+                if self.domain_lexicon.probe_spans(compact_cl, pos, max_span_len=24, per_span_limit=1):
+                    has_lex_edge = True
+                    break
+
+        clm_beam = max(5, min(bs, 10))
+        if not non_full_pos:
+            # Clean Dual-Lane Coverage: pure ZH, mixed ZH+EN, single-letter A-Z, glued/spaced EN prefix, or domain lexicon!
+            v12_cands, _ = v12.decode_dual_lane_beam(
+                cl,
+                context=context,
+                beam_size=clm_beam,
+                allow_en_lane=True,
+                allow_fuzzy=False,
+                use_incremental=use_incremental,
+                use_lexicon=True,
+                en_pred=self.en_pred,
+                cancel_fn=cancel_fn,
+            )
+            if cancel_fn is not None and cancel_fn():
+                return ([], "CANCELLED", False, True)
+            if not v12_cands:
+                return None
+
+            # CRITICAL MIXED GUARD: NEVER pass mixed candidates containing ANY ASCII letter/digit into UER-102M!
+            top_has_ascii = any(_RE_HAS_ASCII_ALNUM.search(t) for t, _ in v12_cands[:2])
+            if top_has_ascii:
+                return (v12_cands, "L2_V12_BILINGUAL_DAG", False, False)
+
+            used_uer = False
+            can_uer = (not has_lex_edge) and len(v12_cands) >= 2 and len(v12_cands[0][0]) >= 3
+            if rerank and can_uer and self.uer_reranker is not None:
+                fused = self.uer_reranker.fuse_v11_candidates(
+                    context, v12_cands, top_k=5, margin_skip=6.0, cancel_fn=cancel_fn
+                )
+                if fused is None:
+                    return ([], "CANCELLED", False, True)
+                if fused is not v12_cands:
+                    used_uer = True
+                v12_cands = fused
+            rt = "L2_V12_UER_TRI_DAG" if used_uer else "L2_V12_CHARLM_DAG"
+            return (v12_cands, rt, can_uer, False)
+
+        # Subcase A: 1-edit localized pure-ZH typo (`jintain`, `zhogguo`, `womingtianqushaghai`)
+        if cl.islower() and len(cl) >= 6 and v12.can_fuzzy_repair(cl):
+            v12_cands, _ = v12.decode_dual_lane_beam(
+                cl,
+                context=context,
+                beam_size=clm_beam,
+                allow_en_lane=False,
+                allow_fuzzy=True,
+                use_incremental=False,
+                use_lexicon=True,
+                en_pred=None,
+                cancel_fn=cancel_fn,
+            )
+            if cancel_fn is not None and cancel_fn():
+                return ([], "CANCELLED", False, True)
+            if not v12_cands:
+                return None
+            used_uer = False
+            can_uer = len(v12_cands) >= 2 and len(v12_cands[0][0]) >= 3
+            if rerank and can_uer and self.uer_reranker is not None:
+                fused = self.uer_reranker.fuse_v11_candidates(
+                    context, v12_cands, top_k=5, margin_skip=6.0, cancel_fn=cancel_fn
+                )
+                if fused is None:
+                    return ([], "CANCELLED", False, True)
+                if fused is not v12_cands:
+                    used_uer = True
+                v12_cands = fused
+            rt = "L2_V12_UER_TRI_DAG" if used_uer else "L2_V12_FUZZY_DAG"
+            return (v12_cands, rt, can_uer, False)
+
+        # Subcase B: Clean partial jianpin (`wojtqchifan`, `nihaowsm`) OR live mid-syllable trailing prefix (`womingt`)
+        if cl.islower() and all(("a" <= ch <= "z") or ch in (" ", "'") for ch in cl):
+            if not any(_looks_english_token(p) for p in ws_pts):
+                only_trailing_prefix = (
+                    len(non_full_pos) == 1
+                    and non_full_pos[0][1] == tot_l
+                    and (non_full_pos[0][2] or "") in v12.valid_prefixes
+                )
+                is_partial_jp = False
+                if (not only_trailing_prefix) and len(cl) >= 6 and segment_pinyin_flexible is not None:
+                    segs = segment_pinyin_flexible(cl, valid_pinyin=v12.valid_pinyin)
+                    if segs and len(segs) >= 3:
+                        n_full = sum(1 for tok, is_f in segs if is_f and len(tok) >= 2)
+                        n_init = sum(1 for _, is_f in segs if not is_f)
+                        if n_full >= 2 and n_init >= 1 and (n_full + n_init) == len(segs):
+                            is_partial_jp = True
+                if only_trailing_prefix or is_partial_jp:
+                    v12_cands, _ = v12.decode_dual_lane_beam(
+                        cl,
+                        context=context,
+                        beam_size=max(6, min(bs, 8)),
+                        allow_en_lane=True,
+                        allow_fuzzy=False,
+                        use_incremental=use_incremental,
+                        use_lexicon=True,
+                        en_pred=self.en_pred,
+                        cancel_fn=cancel_fn,
+                    )
+                    if cancel_fn is not None and cancel_fn():
+                        return ([], "CANCELLED", False, True)
+                    if v12_cands:
+                        return (v12_cands, "L2_V12_PARTIAL_JP", False, False)
+
+        # Otherwise fall cleanly through to v9.0-4L + SpanShield!
+        return None
+
+    def _try_v12_bilingual_tri_route(
+        self,
+        raw_input: str,
+        norm_in: str,
+        context: str,
+        bs: int,
+        rerank: bool,
+        jp_secondary: List[str],
+        cancel_fn,
+        t0: float,
+    ) -> Optional[Dict[str, object]]:
+        """Route single-clause and punctuated inputs through v12.0 Unified Dual-Lane + pure-ZH UER-102M."""
+        tokens = _RE_V12_CLAUSE_SPLIT.split(norm_in)
+        if len(tokens) == 1:
+            cl_res = self._decode_v12_tri_clause(
+                norm_in, context=context, bs=bs, rerank=rerank, use_incremental=True, cancel_fn=cancel_fn
+            )
+            if cl_res is None:
+                return None
+            scored_cands, rt, expose_uer, was_cancelled = cl_res
+            if was_cancelled:
+                return {
+                    "pred": raw_input,
+                    "candidates": [raw_input],
+                    "route": "CANCELLED",
+                    "reason": "preempted_by_newer_keystroke",
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "cache_hit": False,
+                    "cancelled": True,
+                }
+            cands_out = [t for t, _ in scored_cands if t]
+            if not cands_out:
+                return None
+            for js in jp_secondary:
+                if js and js not in cands_out:
+                    cands_out.append(js)
+            if raw_input not in cands_out:
+                cands_out.append(raw_input)
+            return {
+                "pred": cands_out[0],
+                "candidates": cands_out,
+                "scored_cands": list(scored_cands[:6]) if expose_uer else [],
+                "route": rt,
+                "reason": rt.lower(),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "cache_hit": False,
+            }
+
+        # Multi-clause punctuated sentence (`womingtianqubeijing, niyaobuyaoqu?`)
+        _PUNC_ZH = {",": "，", ".": "。", "?": "？", "!": "！", ";": "；"}
+        cur_ctx = context or ""
+        out_parts: List[str] = []
+        routes: List[str] = []
+        last_had_cjk = False
+        for idx, tok in enumerate(tokens):
+            if not tok:
+                continue
+            if idx % 2 == 1:
+                p_out = _PUNC_ZH[tok] if (last_had_cjk and len(tok) == 1 and tok in _PUNC_ZH) else tok
+                out_parts.append(p_out)
+                cur_ctx = (cur_ctx + p_out)[-180:]
+            else:
+                st = tok.strip()
+                if not st:
+                    continue
+                cl_res = self._decode_v12_tri_clause(
+                    st, context=cur_ctx, bs=min(bs, 6), rerank=rerank, use_incremental=False, cancel_fn=cancel_fn
+                )
+                if cl_res is None:
+                    # If any clause isn't cleanly handled by v12 Dual-Lane, fall back whole sentence to v9.0-4L!
+                    return None
+                scored_cands, rt, _, was_cancelled = cl_res
+                if was_cancelled:
+                    return {
+                        "pred": raw_input,
+                        "candidates": [raw_input],
+                        "route": "CANCELLED",
+                        "reason": "preempted_by_newer_keystroke",
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "cache_hit": False,
+                        "cancelled": True,
+                    }
+                if not scored_cands:
+                    return None
+                dec = scored_cands[0][0]
+                if out_parts and not last_had_cjk and out_parts[-1][-1] in ",;.!?":
+                    out_parts.append(" ")
+                out_parts.append(dec)
+                routes.append(rt)
+                last_had_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in dec)
+                cur_ctx = (cur_ctx + dec)[-180:]
+
+        if not out_parts:
+            return None
+        joined = "".join(out_parts)
+        cands_out = [joined]
+        if raw_input not in cands_out:
+            cands_out.append(raw_input)
+        main_rt = "L2_V12_BILINGUAL_DAG" if any(r == "L2_V12_BILINGUAL_DAG" for r in routes) else (routes[0] if routes else "L2_V12_CHARLM_DAG")
+        return {
+            "pred": joined,
+            "candidates": cands_out,
+            "scored_cands": [],
+            "route": main_rt,
+            "reason": "v12_multi_clause",
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "cache_hit": False,
+        }
 
     def _put_cache(self, key, val):
         self._cache[key] = val

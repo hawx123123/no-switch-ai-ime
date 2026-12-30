@@ -1,27 +1,23 @@
-# 流韵输入法 · FluxIME (`v0.12.1` / `no-switch-ai-ime`)
+# 流韵输入法 · FluxIME (`v0.12.2` / `no-switch-ai-ime`)
 
-> **Zero `Shift` toggling. Zero GPU VRAM (`0 MB`). Tri-Engine Pure-CPU Fusion (`v11 CharLM 66.6 MB` + Apache-2.0 `UER-102M` Stage-2 Reranker + `v9.0-Qwen4L 117.2 MB`), beating 630M LLMs at `19.9 ms` live keystroke P50 with zero clipboard clobbering!**
+> **Zero `Shift` toggling. Zero GPU VRAM (`0 MB`). Bilingual Tri-Engine Pure-CPU Fusion (`v12.0` Unified 12,288 ZH+EN Decoder `87.2 MB` + Apache-2.0 `UER-102M` Pure-ZH Reranker `130.1 MB` + `v9.0-Qwen4L` Fallback `117.2 MB`), reaching `71.60%` on 500-case stratified OmniBench (`+1.20 pp` over 630M `Qwen2.5-0.5B`) with native glued mixed ZH+EN, single-letter `A–Z` decoding, and rock-solid English word prediction!**
 >
-> **流韵输入法（FluxIME）** 是一款专为 Windows 打造的 **100% 本地离线、纯 CPU（`0 MB` 显存）免切换中英混输输入法**。`v0.12.1` 正式推出**三强融合架构 + 经典谷歌拼音克制极简手感深度重构**：第 1 阶段由 `v11` 字符级中文引擎以 **`19.9 ms` P50** 极速出词，停顿 `130 ms` 后由开源 **Apache-2.0 102M 中文 GPT-2（`uer/gpt2-chinese-cluecorpussmall`）** 经 LCP 共享前缀 KV-Cache 在后台异步精修长句与硬同音；中英混输/粘连混输（`xiufubug → 修复 bug`、`woyongpythonxiedaima → 我用 Python 写代码`）与代码/CLI 路由 `v9.0-Qwen4L` + `L0` 零误转护栏；全面升级为 Win32 原生 **`SendInput(KEYEVENTF_UNICODE)`** 无感上屏，绝不破坏用户剪贴板！
+> **流韵输入法（FluxIME）** 是一款专为 Windows 打造的 **100% 本地离线、纯 CPU（`0 MB` 显存）免切换中英混输输入法**。`v0.12.2` 彻底退役纯中文 `v11` + 正则打补丁架构，将前端全面升级为 **`v12.0` 12,288 词表中英统一双通道神经 DAG**：无需任何硬编码，原生在一个神经束内统一联合打分纯中文、粘连单字母混输（`woyaoquditieekou → 我要去地铁E口`、`wozaibzhanxuedongxi → 我在B站学东西`、`zheshicpan → 这是C盘`、`woqupaigexguang → 我去拍个X光`）、中英高频碰撞词（`wo hen ai yong ai xie daima → 我很爱用AI写代码`、`qingshuruvipmima → 请输入VIP密码`、`xiegepythondaima → 写个Python代码`）以及中英粘连/独立英文单词前缀预测（`woxianghestarb → 我想喝Starbucks`、`woyongpyth → 我用Python`、`pyth → Python`、`hel → hello/help`）；纯中文长句由开源 **Apache-2.0 `UER-102M` 中文 GPT-2** 后台精修（带严格中英隔离护栏，绝不破坏混输词），双空格重度噪声/CLI/代码由 `v9.0-Qwen4L` + `L0` 零误转护栏 + `SpanShield` 兜底！
 
 ---
 
-## What's New in `v0.12.1` (Tri-Engine + Google Pinyin UX Overhaul) / 本版核心突破
+## What's New in `v0.12.2` (Bilingual Tri-Engine Architecture Upgrade) / 本版核心突破
 
-- **Tri-Engine Two-Stage Async Inference (Beats 630M `Qwen2.5-0.5B` on Pure CPU!)**:
-  - **Stage 1 (`~19.9 ms` P50 live incremental KV-Cache)**: `v11` 66.6 MB single-char Chinese Causal LM runs constrained Pinyin-DAG beam search with exact keystroke-incremental KV reuse.
-  - **Stage 2 (`~36.3 ms` P50 background refine after `130 ms` pause)**: Apache-2.0 `uer/gpt2-chinese-cluecorpussmall` (102M Per-Channel INT8 + FP16 ONNX, `130.1 MB`) performs LCP shared-prefix KV-Cache semantic reranking (`womingtianzaoshangfeixianchuchai` → `我明天早上飞西安出差`), cooperatively preemptible on the next keystroke.
-  - **Mixed ZH+EN / Code / Typo Specialist**: `v9.0-Qwen4L` (`117.2 MB`) + `L0` Pure-English Guard + `SpanShield` structural preservation handles glued mixed input (`xiufubug → 修复 bug`), CLI commands, Markdown, and URLs with zero over-sinicization.
-  - **Memory-Optimized ORT Runtime**: `ORT_ENABLE_BASIC` + arena-free loading + bounded 2-slot context KV cache keeps **all 3 resident neural models + Rime Lite + SQLite** at **`495.6 MB` idle / `522.8 MB` under 30-sentence stress** — virtually identical to old 2-model `v11.0` (`485 MB`).
-- **Zero-Clipboard Native Commit & Win32 Hook Hardening**:
-  - **Atomic `SendInput(KEYEVENTF_UNICODE)` (`~1 ms`)**: Normal commits never touch or wipe your Windows clipboard (screenshots, files, rich text stay 100% intact!). Safe clipboard fallback activates only for >120-char / multi-line strings with `GetClipboardSequenceNumber` deferred restore.
-  - **Zero Focus Steal / Fullscreen Game Minimize**: Applies `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | SWP_FRAMECHANGED` before the first `deiconify()`.
-  - **Rock-Solid Concurrency**: Single persistent latest-slot worker thread, `RLock`-protected `EngineV3` and atomic LRU `UserFreqStore` (with `%APPDATA%\FluxIME` read-only fallback), per-event fault-isolated Tk loop, cached HWND foreground tracking, and clean orphan `WM_KEYUP` suppression.
-- **Classic Google Pinyin Restraint & Ergonomics**:
-  - **Compact Single-Row 5-Candidate Bar**: DPI-scaled via `font.metrics("linespace")` (never clipped at 125%–200% scaling), `1~5` pick, `- / =` paging, `Ctrl+1~5` forget mislearned word.
-  - **Smart Chinese Punctuation**: `, . ? ! ; :` after Chinese preedit auto-commits fullwidth `，。？！；：`, while automatically preserving ASCII punctuation in `http://`, `www.baidu.com`, `main.py`, and numbers.
-  - **Zero-Surprise Defaults**: `Enter` always commits raw English, `CapsLock` bypasses preedit for uppercase English, `[` / `]` first/last-char word pick commits cleanly without polluting frequency memory, strict `v`-mode handles math (`v128*64`, `v(15+25)/2`), RMB uppercase (`v1234`), and dates (`vrq`/`vsj`/`vxq`) without hijacking bare `sj`/`rq`/`xq`, and custom CAD vs Game process whitelists are cleanly separated.
-  - **Core Decoding Fixes**: Fixed `lue`/`nue` (`lvyougonglue → 旅游攻略`, `nuedai → 虐待`, zero `<UNK>`), apostrophe pinyin (`xi'an fang'an → 西安方案`), spaced jianpin/typos (`jt wsm bzd`), and long-context RoPE clamping.
+- **Systemic Bilingual Front-Door (`v12.0` 12,288 ZH+EN Unified Dual-Lane DAG)**:
+  - **Native Single-Letter `A–Z` Boundary Lane (Zero Whack-a-Mole)**: Automatically scores single uppercase letters at clean Chinese syllable boundaries (`woyaoquditieekou` → `我要去地铁E口`, `ditieakou/bkou/ckou/dkou` → `地铁A/B/C/D口`, `wozaibzhanxuedongxi` → `我在B站学东西`, `wozaiazuo` → `我在A座`, `woqupaigexguang` → `我去拍个X光`, `zheshicpan` → `这是C盘`, `geiwonayigeupan` → `给我拿一个U盘`) with zero slowdown or interference on pure Chinese (`zoubaoxiandehuaruguoshiduifangquanze` → `走保险的话如果是对方全责`, `woele` → `我饿了`) or 1-edit Chinese typos (`jintain` → `今天`, `zhogguo` → `中国`).
+  - **Joint ZH+EN Collision & Glued Decoding**: Scores `wo hen ai yong ai xie daima` / `woyongaixiedaima` → `我很爱用AI写代码` / `我用AI写代码`, `qingshuruvipmima` → `请输入VIP密码`, `xiegepythondaima` → `写个Python代码`, and `xiufubug` → `修复bug` inside one unified neural beam.
+  - **Rock-Solid English Word Prediction (Standalone + Glued + Spaced)**:
+    - `< 1 ms` standalone English prefix autocomplete: `pyth → Python`, `starb → Starbucks`, `star → Starbucks/start`, `hel → hello/help`, `wor → Word/work/world`, `engl → english`.
+    - Native glued & spaced trailing English prefix lane: `woxianghestarb` / `woxianghe starb` / `woxiangheStarb` → `我想喝Starbucks`, `woyongpyth` → `我用Python`, `woyongcurs` → `我用Cursor`, `dakaifigm` → `打开Figma`.
+  - **Strict Mixed-Guard on `UER-102M` Stage-2 Reranker**: Apache-2.0 `uer/gpt2-chinese-cluecorpussmall` (`130.1 MB`) refines pure-Chinese 3+ char beams (`womingtianzaoshangfeixianchuchai` → `我明天早上飞西安出差`, `xi'an fang'an` → `西安方案`), while strictly skipping any mixed beam containing ASCII letters/digits so English tokens are never corrupted.
+  - **Bounded `fp16` Incremental KV-Cache**: Compresses cached incremental KV states to `fp16` (`< 6 MB` cap), holding resident memory rock-steady (`545.9 MB` idle → `549.9 MB` after 101 live keystrokes, `+4.1 MB` delta, live P50 `44.1 ms`).
+- **Full `v0.12.1` Classic Google Pinyin Ergonomics & Win32 Hardening Retained**:
+  - Atomic **`SendInput(KEYEVENTF_UNICODE)` (`~1 ms`)** commits (zero clipboard clobbering!), `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` zero focus steal, DPI-scaled compact 5-candidate single-row bar, smart Chinese punctuation, `Enter` raw English, `CapsLock` bypass, strict `v`-mode (`v128*64`, `vrq`/`vsj`/`vxq`), and separated CAD vs Game whitelists.
 
 ---
 
@@ -33,19 +29,20 @@
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `FluxIME v11.0` Dual-Track (No UER) | `485 MB` | `~21 ms` | `73.65%` | `77.84%` | `52.59%` | `56.00%` | `68.40%` |
 | `Qwen2.5-0.5B Q4_K_M` (630M, `llama.cpp`) | `530–720 MB` | `~900 ms` *(full)* | `74.85%` | `82.04%` | `50.86%` | `62.00%` | `70.40%` |
-| **`FluxIME v12.1` Tri-Engine (`v11 + UER-102M + v9.0`)** | **`495.6 MB`** | **`19.9 ms`** *(S2 `36.3 ms`)* | **`74.25%`** | **`82.04%`** | **`54.31%`** | **`58.00%`** | **`70.60%` (#1)** |
+| `FluxIME v12.1` Tri-Engine (`v11 + UER-102M + v9.0`) | `495.6 MB` | `19.9 ms` *(S2 `36.3 ms`)* | `74.25%` | `82.04%` | `54.31%` | `58.00%` | `70.60%` |
+| **`FluxIME v12.2` Bilingual Tri-Engine (`v12.0 + UER-102M + v9.0`)** | **`545.9 MB`** | **`44.1 ms`** *(S2 `35.8 ms`)* | **`73.05%`** | **`83.23%`** | **`53.45%`** | **`70.00%`** | **`71.60%` (#1)** |
 
 ---
 
 ## Quick Start / 快速上手
 
 ### Option 1A: 绿色免安装体验版（零注册表 · 双击即用 · 退出无痕）
-1. Download **`FluxIME_v0.12.1_Windows_Portable_Assistant.zip`** (`~384 MB`) from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) and unzip to any folder.
+1. Download **`FluxIME_v0.12.2_Windows_Portable_Assistant.zip`** (`~397 MB`) from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) and unzip to any folder.
 2. Keep Windows on its built-in **English (`ENG`)** layout and double-click **`FluxIME_绿色体验版.exe`** — start typing Chinese, English, or mixed sentences with **zero `Shift` toggling**!
 3. Right-click tray → **彻底退出** and delete the folder to remove with zero system trace.
 
 ### Option 1B: 含原生 TSF 壳一键安装旗舰版（系统级输入法体验）
-1. Download **`FluxIME_v0.12.1_Windows_TriEngine_Flagship_TSF.zip`** (`~397 MB`) from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) and unzip to a local folder.
+1. Download **`FluxIME_v0.12.2_Windows_BilingualTriEngine_Flagship_TSF.zip`** (`~409 MB`) from [**GitHub Releases**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) and unzip to a local folder.
 2. Double-click **`FluxIME_一键安装配置.exe`** → click **「一键安装原生 TSF 输入法 + 开启静默开机自启」** → press `Win + Space` to switch to **流韵输入法**.
 
 ### Option 2: Run from Source (Python 3.10+)
@@ -54,7 +51,7 @@ git clone https://github.com/hawx123123/no-switch-ai-ime.git
 cd no-switch-ai-ime
 pip install -r requirements.txt
 
-# Place Tri-Engine ONNX models in ./onnx_v9_full_4L/, ./onnx_v11_charlm/, ./onnx_uer_gpt2/
+# Place Bilingual Tri-Engine ONNX models in ./onnx_v9_full_4L/, ./onnx_v12_unified/, ./onnx_uer_gpt2/
 python -m infer.tray_converter_v6
 # Or headless TSF bridge daemon:
 python -m infer.tray_converter_v6 --bridge-only

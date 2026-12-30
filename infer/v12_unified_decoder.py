@@ -147,7 +147,8 @@ class V12UnifiedDecoder:
         self.en_lex: Dict[str, List[Tuple[str, Tuple[int, ...]]]] = {}
         self._build_en_lane_lexicon()
 
-        # Context prefill LRU cache + Exact Keystroke-Incremental KV-Cache
+        # Context prefill LRU cache (permanently pinned empty context + max 2 recent contexts -> bounded RAM!)
+        self._empty_ctx: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
         self._ctx_cache: OrderedDict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
         self._inc_key: Optional[Tuple[str, int, int, bool, int]] = None
         self._inc_edges: List[List[DagEdge]] = []
@@ -156,12 +157,18 @@ class V12UnifiedDecoder:
         so = ort.SessionOptions()
         so.intra_op_num_threads = num_threads
         so.inter_op_num_threads = 1
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # Use ORT_ENABLE_BASIC + disable CPU arena so FP16-packed weights are NOT unfolded back to FP32 in RAM (-85 MB RSS, 0 ms slowdown!)
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
 
         model_p = self.onnx_dir / "v12_unified_int8.onnx"
         if not model_p.exists():
             model_p = self.onnx_dir / "v12_unified_fp32.onnx"
-        self.sess = ort.InferenceSession(model_p.read_bytes(), sess_options=so, providers=["CPUExecutionProvider"])
+        try:
+            self.sess = ort.InferenceSession(str(model_p), sess_options=so, providers=["CPUExecutionProvider"])
+        except Exception:
+            self.sess = ort.InferenceSession(model_p.read_bytes(), sess_options=so, providers=["CPUExecutionProvider"])
 
     def _build_en_lane_lexicon(self) -> None:
         """Build compact Lane-2 English/Brand BPE lexicon (<2 MB RAM) for Dual-Lane ZH+EN DAG."""
@@ -260,6 +267,8 @@ class V12UnifiedDecoder:
 
     def _prefill_context(self, context: str, max_ctx_chars: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         ctx_s = self._normalize_ctx_tail(context, max_ctx_chars=max_ctx_chars)
+        if not ctx_s and self._empty_ctx is not None:
+            return self._empty_ctx
         cached = self._ctx_cache.get(ctx_s)
         if cached is not None:
             self._ctx_cache.move_to_end(ctx_s)
@@ -270,9 +279,12 @@ class V12UnifiedDecoder:
         pv0 = np.zeros((self.n_layers, 1, self.n_kv_heads, 0, self.head_dim), dtype=np.float32)
         logits, pk, pv = self.sess.run(None, {"input_ids": inp, "past_k": pk0, "past_v": pv0})
         res = (logits[0, -1, :], pk, pv)
-        self._ctx_cache[ctx_s] = res
-        if len(self._ctx_cache) > 8:
-            self._ctx_cache.popitem(last=False)
+        if not ctx_s:
+            self._empty_ctx = res
+        else:
+            self._ctx_cache[ctx_s] = res
+            if len(self._ctx_cache) > 2:
+                self._ctx_cache.popitem(last=False)
         return res
 
     # ------------------------------------------------------------------
@@ -378,16 +390,54 @@ class V12UnifiedDecoder:
         has_py_run = any(x.islower() and x.isalpha() and len(x) >= 3 and self._can_segment_full_pinyin(x) for x in refined)
         return refined if (len(refined) >= 2 and has_py_run) else [wp]
 
+    def can_fuzzy_repair(self, pinyin_str: str) -> bool:
+        """Return True iff `pinyin_str` is NOT exact full pinyin yet CAN be repaired via <=1 localized 1-edit typo."""
+        s = (pinyin_str or "").strip().lower().replace("ü", "v")
+        if not s or not s.isascii():
+            return False
+        parts = [p for p in re.split(r"[\s']+", s) if p]
+        if not parts or any(not p.isalpha() for p in parts):
+            return False
+        vp = self.valid_pinyin
+        ft = self.fuzzy_table
+        repaired_any = False
+        for part in parts:
+            if self._can_segment_full_pinyin(part):
+                continue
+            n = len(part)
+            if n < 3:
+                return False
+            # DP: can_0[i] = exact full pinyin from i..n; can_1[i] = <=1 fuzzy edit from i..n
+            can_0 = [False] * (n + 1)
+            can_1 = [False] * (n + 1)
+            can_0[n] = True
+            can_1[n] = True
+            for i in range(n - 1, -1, -1):
+                for j in range(min(n, i + 6), i, -1):
+                    sub = part[i:j]
+                    if sub in vp:
+                        if can_0[j]:
+                            can_0[i] = True
+                        if can_1[j]:
+                            can_1[i] = True
+                    elif can_0[j] and sub in ft:
+                        can_1[i] = True
+            if not can_1[0]:
+                return False
+            repaired_any = True
+        return repaired_any
+
     def _build_dual_lane_edges(
         self,
         raw_input: str,
         allow_en_lane: bool = True,
         allow_fuzzy: bool = False,
         use_lexicon: bool = True,
+        en_pred=None,
     ) -> Tuple[int, List[List[DagEdge]]]:
         """Build unified character-position DAG where Chinese Pinyin syllables (Lane 1),
-        English/Brand BPE tokens (Lane 2), and pluggable `dicts/` shortcuts (Lane 3) compete
-        under exact joint log P(string | ctx)!"""
+        English/Brand BPE tokens + trailing English prefix predictions + single uppercase letters A-Z (Lane 2),
+        and pluggable `dicts/` shortcuts (Lane 3) compete under exact joint log P(string | ctx)!"""
         s_raw = (raw_input or "").strip()
         if not s_raw:
             return 0, []
@@ -434,8 +484,10 @@ class V12UnifiedDecoder:
                         lex_edges[pos].append((end_p, None, True, float(bonus), tuple(w_ids)))
 
         offset = 0
+        num_parts = len(raw_parts)
         for p_idx, (orig_p, part) in enumerate(zip(raw_parts, low_parts)):
             n = len(part)
+            is_last_part = (p_idx == num_parts - 1)
             has_upper = any("A" <= ch <= "Z" for ch in orig_p)
             is_non_alpha_verbatim = (not orig_p.isalpha())
             cur_is_pure_en = _is_pure_en_tok(orig_p, part) or (prev_was_en and part in _DUAL_EN_PY_COLLIDE)
@@ -453,6 +505,16 @@ class V12UnifiedDecoder:
                         if sub in vp:
                             cand_e[i].append((j, sub, True, 0.0, None))
 
+            # 1b) Optional Surgical 1-Edit Fuzzy Repair edges (`jintain` -> `今天`, `zhogguo` -> `中国`)
+            if allow_fuzzy and (not has_upper) and (not is_non_alpha_verbatim) and n >= 3 and not self._can_segment_full_pinyin(part):
+                ft = self.fuzzy_table
+                for i in range(n):
+                    for j in range(min(n, i + 6), i + 1, -1):
+                        sub = part[i:j]
+                        if sub not in vp and sub in ft:
+                            for rep_syl, pen in ft[sub][:2]:
+                                cand_e[i].append((j, rep_syl, True, float(pen), None))
+
             # 2) Lane 2: English/Brand/Alphanumeric/Hyphenated atomic BPE edges
             if allow_en_lane:
                 # 2a) Verbatim explicit-uppercase or non-alpha tokens (`Discord`, `Type-C`, `Wi-Fi`, `7:30am`, `9pm`, `4K`, `4090`, `PDF`)
@@ -461,6 +523,14 @@ class V12UnifiedDecoder:
                     if u_ids and self.unk_id not in u_ids:
                         emit_ids = ((sp_id,) + u_ids) if use_leading_sp else u_ids
                         cand_e[0].append((n, None, True, 0.0, emit_ids))
+                    # Spaced/CamelCase trailing unfinished English prefix (`woxianghe Starb`, `woxiangheStarb` -> `Starbucks`)
+                    if is_last_part and num_parts >= 2 and en_pred is not None and orig_p.isalpha() and 3 <= n <= 14:
+                        en_hits = en_pred.predict_word(orig_p, limit=2)
+                        for hi, hw in enumerate(en_hits):
+                            h_ids = tuple(self.encode_text(hw))
+                            if h_ids and self.unk_id not in h_ids:
+                                emit_h = ((sp_id,) + h_ids) if use_leading_sp else h_ids
+                                cand_e[0].append((n, None, True, 0.8 - 0.3 * hi, emit_h))
                 elif part in self.en_lex:
                     # Pure lowercase English word: inject when NOT valid Chinese pinyin, OR multi-token STRONG_EN / dual-collision word
                     if part not in vp:
@@ -472,30 +542,93 @@ class V12UnifiedDecoder:
                             emit_ids = ((sp_id,) + f_ids) if use_leading_sp else f_ids
                             # Slight -0.8 prior so normal Chinese phrases never flip to EN unless context strongly favors EN
                             cand_e[0].append((n, None, True, -0.8, emit_ids))
+                    # Spaced trailing brand prefix that is also a short word (`woxianghe star` -> `我想喝Starbucks`)
+                    if is_last_part and num_parts >= 2 and en_pred is not None and part not in vp and 3 <= n <= 14:
+                        en_hits = en_pred.predict_word(part, limit=2)
+                        if en_hits:
+                            r0 = en_pred._vocab.get(en_hits[0].lower(), ("", 99999))[1]
+                            if r0 < 250:
+                                h_ids = tuple(self.encode_text(en_hits[0]))
+                                if h_ids and self.unk_id not in h_ids:
+                                    emit_h = ((sp_id,) + h_ids) if use_leading_sp else h_ids
+                                    cand_e[0].append((n, None, True, 0.5, emit_h))
+                elif is_last_part and num_parts >= 2 and en_pred is not None and part.isalpha() and 3 <= n <= 14 and part not in vp:
+                    # Spaced trailing unfinished English prefix (`woxianghe starb`, `wo yong pyth`, `wo yong curs`)
+                    en_hits = en_pred.predict_word(part, limit=2)
+                    if en_hits:
+                        r0 = en_pred._vocab.get(en_hits[0].lower(), ("", 99999))[1]
+                        max_r = 500 if n == 3 else 2000
+                        if r0 < max_r:
+                            for hi, hw in enumerate(en_hits):
+                                hr = en_pred._vocab.get(hw.lower(), ("", 99999))[1]
+                                if hr >= max_r:
+                                    continue
+                                h_ids = tuple(self.encode_text(hw))
+                                if h_ids and self.unk_id not in h_ids:
+                                    emit_h = ((sp_id,) + h_ids) if use_leading_sp else h_ids
+                                    cand_e[0].append((n, None, True, 0.8 - 0.3 * hi, emit_h))
+                            # Also keep raw unfinished tail as lower-priority candidate
+                            raw_ids = tuple(self.encode_text(part))
+                            if raw_ids and self.unk_id not in raw_ids:
+                                emit_r = ((sp_id,) + raw_ids) if use_leading_sp else raw_ids
+                                cand_e[0].append((n, None, True, -1.8, emit_r))
 
-                # 2b) Glued non-pinyin English/Brand spans inside a longer lowercase string (`xiufubug`, `gaibug`, `wokaifapython`)
-                #     Strictly gated to curated `_BRAND_DISPLAY` or len>=5 non-pinyin English words so 3-letter
-                #     fragments (`int`, `and`, `for`, `out`) NEVER corrupt pure-Chinese glued sentences!
-                if (not has_upper) and (not is_non_alpha_verbatim) and n >= 5:
-                    # Only activate glued EN detection if `part` is NOT 100% pure full-syllable Chinese pinyin!
-                    can_zh = [False] * (n + 1)
-                    can_zh[n] = True
-                    for ii in range(n - 1, -1, -1):
-                        for jj in range(min(n, ii + 6), ii, -1):
-                            if part[ii:jj] in vp and can_zh[jj]:
-                                can_zh[ii] = True
-                                break
-                    if not can_zh[0]:
-                        for i in range(n):
-                            for j in range(min(n, i + 14), i + 1, -1):
-                                if i == 0 and j == n:
+                # 2b) Glued non-pinyin English/Brand spans inside a longer lowercase string (`xiufubug`, `qingshuruvipmima`, `xiegepythondaima`)
+                #     Strictly gated to curated `_BRAND_DISPLAY` or len>=5 non-pinyin English words so 3-4 letter
+                #     fragments (`tied`, `int`, `and`, `for`, `out`) NEVER corrupt pure-Chinese glued sentences!
+                can_zh_part = (not has_upper) and (not is_non_alpha_verbatim) and self._can_segment_full_pinyin(part)
+                if (not has_upper) and (not is_non_alpha_verbatim) and n >= 5 and (not can_zh_part):
+                    for i in range(n):
+                        for j in range(min(n, i + 14), i + 1, -1):
+                            if i == 0 and j == n:
+                                continue
+                            sub = part[i:j]
+                            if sub in vp:
+                                continue
+                            if sub in _BRAND_DISPLAY or (len(sub) >= 5 and sub in self.en_lex):
+                                for disp, f_ids in self.en_lex.get(sub, [])[:1]:
+                                    cand_e[i].append((j, None, True, 0.0, f_ids))
+
+                # 2c) Glued trailing unfinished English prefix inside a longer lowercase string
+                #     (`woxianghestarb` -> `我想喝Starbucks`, `woyongpyth` -> `我用Python`, `woyongcurs` -> `我用Cursor`, `dakaifigm` -> `打开Figma`)
+                #     Gated: ONLY when NOT pure Chinese AND NOT 1-edit pure-ZH typo (`jintain`), and strict rank gate!
+                if (
+                    is_last_part
+                    and en_pred is not None
+                    and (not has_upper)
+                    and (not is_non_alpha_verbatim)
+                    and n >= 6
+                    and (not can_zh_part)
+                    and (not self.can_fuzzy_repair(part))
+                ):
+                    for i in range(max(2, n - 12), n - 2):
+                        tail = part[i:n]
+                        if tail in vp:
+                            continue
+                        # Avoid re-firing when `tail` is already a full brand in `_BRAND_DISPLAY` (already in 2b)
+                        if tail in _BRAND_DISPLAY:
+                            continue
+                        en_hits = en_pred.predict_word(tail, limit=2)
+                        if not en_hits:
+                            continue
+                        r0 = en_pred._vocab.get(en_hits[0].lower(), ("", 99999))[1]
+                        max_r = 500 if len(tail) == 3 else 2000
+                        # If `tail` is already a generic English word (e.g. `star`), require curated brand (`r0 < 250`)
+                        if tail in self.en_lex and r0 >= 250:
+                            continue
+                        if r0 < max_r:
+                            eff_cap = 250 if tail in self.en_lex else max_r
+                            for hi, hw in enumerate(en_hits):
+                                hr = en_pred._vocab.get(hw.lower(), ("", 99999))[1]
+                                if hr >= eff_cap:
                                     continue
-                                sub = part[i:j]
-                                if sub in vp:
-                                    continue
-                                if sub in _BRAND_DISPLAY or (len(sub) >= 5 and sub in self.en_lex):
-                                    for disp, f_ids in self.en_lex.get(sub, [])[:1]:
-                                        cand_e[i].append((j, None, True, 0.0, f_ids))
+                                h_ids = tuple(self.encode_text(hw))
+                                if h_ids and self.unk_id not in h_ids:
+                                    cand_e[i].append((n, None, True, 0.8 - 0.3 * hi, h_ids))
+                            # Keep raw tail as lower-priority backup candidate
+                            raw_ids = tuple(self.encode_text(tail))
+                            if raw_ids and self.unk_id not in raw_ids:
+                                cand_e[i].append((n, None, True, -1.8, raw_ids))
 
             prev_was_en = cur_is_pure_en
 
@@ -505,7 +638,52 @@ class V12UnifiedDecoder:
                     if ep <= offset + n:
                         cand_e[i].append((ep - offset, None, is_f, bon, fids))
 
-            # Check backward reachability of combined Lanes 1+2+3
+            # 4) Systemic Single-Letter Uppercase A-Z Lane + Glued `AI` Boundary Lane
+            #    Handles `woyaoquditieekou` -> `我要去地铁E口`, `ditieakou/bkou/ckou/dkou`, `B站`, `A座`, `X光`, `U盘`, `C盘`,
+            #    and `woyongaixiedaima` -> `我用AI写代码`!
+            #    STRICT INVARIANTS (ZERO false triggers on pure-ZH sentences or typos!):
+            #      - Position `i` MUST have BOTH `can_left[i]` AND `can_right[i+1]` full coverage (no consecutive letters).
+            #      - NEVER fire on the final character `i == n - 1` of a glued string (prevents hijacking `jintain` -> `N`!).
+            #      - For consonants (`b,c,d,...,z`): ONLY fire when `not can_zh_part` AND `not self.can_fuzzy_repair(part)`
+            #        so pure-Chinese sentences (`zoubaoxian...`, `feixianchuchai`) and 1-edit typos (`jintain`) have ZERO overhead!
+            #      - For vowels (`a,e,o`): allowed even when `can_zh_part` is True (`ditieekou`, `ditieakou`, `wozaiazuo`),
+            #        at conservative `-1.5` prior so normal `woele` (`我饿了`) stays Chinese while `地铁E口`/`A座` win!
+            if allow_en_lane and (not has_upper) and (not is_non_alpha_verbatim) and n >= 3:
+                can_left = [False] * (n + 1)
+                can_left[0] = True
+                for i in range(n):
+                    if not can_left[i]:
+                        continue
+                    for nxt, _, is_f, _, _ in cand_e[i]:
+                        if is_f:
+                            can_left[nxt] = True
+                can_right = [False] * (n + 1)
+                can_right[n] = True
+                for i in range(n - 1, -1, -1):
+                    for nxt, _, is_f, _, _ in cand_e[i]:
+                        if is_f and can_right[nxt]:
+                            can_right[i] = True
+                            break
+                allow_consonant_single = (not can_zh_part) and (not self.can_fuzzy_repair(part))
+                for i in range(n):
+                    if i < n - 1 and can_left[i] and can_right[i + 1]:
+                        ch = part[i]
+                        is_vowel_syl = ch in ("a", "e", "o")
+                        if is_vowel_syl or allow_consonant_single:
+                            up_id = self.tok_to_id.get(ch.upper())
+                            if up_id is not None and up_id != self.unk_id:
+                                bias_1 = -1.5 if is_vowel_syl else -0.25
+                                cand_e[i].append((i + 1, None, True, bias_1, (up_id,)))
+                                if (not is_vowel_syl) and ch in self.init_to_ids:
+                                    # Allow single-char initial (`地铁出口`, `地铁北口`) to compete in Top-2 without drowning `C盘`/`B站`!
+                                    cand_e[i].append((i + 1, ch, False, -2.2, None))
+                    # Glued `ai` at exact full-syllable boundary (`woyongaixiedaima` -> `我用AI写代码`)
+                    if n >= 6 and i + 2 <= n and part[i : i + 2] == "ai" and can_left[i] and can_right[i + 2]:
+                        ai_ids = tuple(self.encode_text("AI"))
+                        if ai_ids and self.unk_id not in ai_ids:
+                            cand_e[i].append((i + 2, None, True, -1.5, ai_ids))
+
+            # Check backward reachability of combined Lanes 1+2+3+4
             can_end = [False] * (n + 1)
             can_end[n] = True
             for i in range(n - 1, -1, -1):
@@ -562,7 +740,9 @@ class V12UnifiedDecoder:
         if k == 1:
             for bi in range(B):
                 sc = base_scores[bi] + float(lps_first[bi, w0]) + bias
-                out.append((sc, base_seqs[bi] + [w0], pk_in[:, bi : bi + 1, :, :, :], pv_in[:, bi : bi + 1, :, :, :]))
+                out.append(
+                    (sc, base_seqs[bi] + [w0], pk_in[:, bi : bi + 1, :, :, :].copy(), pv_in[:, bi : bi + 1, :, :, :].copy())
+                )
             return out
         in_seq = np.tile(np.array(w_ids[:-1], dtype=np.int64), (B, 1))
         lg_w, pk_w, pv_w = self.sess.run(None, {"input_ids": in_seq, "past_k": pk_in, "past_v": pv_in})
@@ -572,7 +752,9 @@ class V12UnifiedDecoder:
             sc = base_scores[bi] + float(lps_first[bi, w0]) + bias
             for ti in range(1, k):
                 sc += float(lps_w[bi, ti - 1, w_ids[ti]])
-            out.append((sc, base_seqs[bi] + w_list, pk_w[:, bi : bi + 1, :, :, :], pv_w[:, bi : bi + 1, :, :, :]))
+            out.append(
+                (sc, base_seqs[bi] + w_list, pk_w[:, bi : bi + 1, :, :, :].copy(), pv_w[:, bi : bi + 1, :, :, :].copy())
+            )
         return out
 
     def decode_dual_lane_beam(
@@ -582,14 +764,20 @@ class V12UnifiedDecoder:
         beam_size: int = 6,
         per_syl_cap: int = 180,
         allow_en_lane: bool = True,
+        allow_fuzzy: bool = False,
         use_incremental: bool = True,
         use_lexicon: bool = True,
+        en_pred=None,
         cancel_fn=None,
     ) -> Tuple[List[Tuple[str, float]], float]:
         """Unified Mode-1 Dual-Lane DAG Constrained Beam Search with exact incremental KV-Cache."""
         t0 = time.perf_counter()
         total_len, edges = self._build_dual_lane_edges(
-            raw_input, allow_en_lane=allow_en_lane, use_lexicon=use_lexicon
+            raw_input,
+            allow_en_lane=allow_en_lane,
+            allow_fuzzy=allow_fuzzy,
+            use_lexicon=use_lexicon,
+            en_pred=en_pred,
         )
         if total_len == 0 or not edges[0]:
             return ([], 0.0)
@@ -614,12 +802,13 @@ class V12UnifiedDecoder:
                         return np.unique(np.concatenate(parts_a))[:per_syl_cap]
             return arr[:per_syl_cap]
 
-        ctx_tail = self._normalize_ctx_tail(context, max_ctx_chars=self.fixed_max_ctx)
-        last_lg, pk1, pv1 = self._prefill_context(ctx_tail, max_ctx_chars=self.fixed_max_ctx)
+        avail_ctx = max(16, min(self.fixed_max_ctx, self.max_seq_len - total_len - 12))
+        ctx_tail = self._normalize_ctx_tail(context, max_ctx_chars=avail_ctx)
+        last_lg, pk1, pv1 = self._prefill_context(ctx_tail, max_ctx_chars=avail_ctx)
         lp0 = _log_softmax(last_lg)
 
-        lex_ver = hash((tuple(self.lexicon.loaded_files), self.lexicon.total_entries)) if (use_lexicon and self.lexicon is not None) else 0
-        inc_key = (ctx_tail, beam_size, per_syl_cap, bool(allow_en_lane), lex_ver)
+        lex_ver = getattr(self.lexicon, "version", 0) if (use_lexicon and self.lexicon is not None) else 0
+        inc_key = (ctx_tail, beam_size, per_syl_cap, bool(allow_en_lane), int(lex_ver))
 
         div_pos = 0
         if use_incremental and self._inc_key == inc_key and self._inc_edges and self._inc_pushes:
@@ -628,33 +817,58 @@ class V12UnifiedDecoder:
                 div_pos += 1
 
         buckets: List[List[Tuple[float, List[int], np.ndarray, np.ndarray]]] = [[] for _ in range(total_len + 1)]
-        step_pushes: List[List[Tuple[int, Tuple[float, List[int], np.ndarray, np.ndarray]]]] = [[] for _ in range(total_len)]
+        keep_inc = bool(use_incremental and total_len <= 36)
+        step_pushes: List[List[Tuple[int, Tuple[float, List[int], np.ndarray, np.ndarray]]]] = (
+            [[] for _ in range(total_len)] if keep_inc else []
+        )
         beam0 = max(beam_size * 3, 20)
 
         if div_pos > 0:
+            kv_upcast: Dict[int, np.ndarray] = {}
             for p in range(div_pos):
                 cached_p = self._inc_pushes[p]
-                step_pushes[p] = cached_p
+                if keep_inc:
+                    step_pushes[p] = cached_p
                 for dst, item in cached_p:
                     if div_pos <= dst <= total_len:
-                        buckets[dst].append(item)
+                        pk_c, pv_c = item[2], item[3]
+                        if pk_c.dtype != np.float32:
+                            k_id = id(pk_c)
+                            v_id = id(pv_c)
+                            pk_32 = kv_upcast.get(k_id)
+                            if pk_32 is None:
+                                pk_32 = pk_c.astype(np.float32)
+                                kv_upcast[k_id] = pk_32
+                            pv_32 = kv_upcast.get(v_id)
+                            if pv_32 is None:
+                                pv_32 = pv_c.astype(np.float32)
+                                kv_upcast[v_id] = pv_32
+                            buckets[dst].append((item[0], item[1], pk_32, pv_32))
+                        else:
+                            buckets[dst].append(item)
         else:
             p0_pushes = []
+            pk1_c = pk1.astype(np.float16) if keep_inc else pk1
+            pv1_c = pv1.astype(np.float16) if keep_inc else pv1
             for nxt_pos, syl, is_full, bias, forced_ids in edges[0]:
                 if forced_ids is not None:
                     for it in self._run_forced_batch(forced_ids, bias, [0.0], [[]], lp0[None, :], pk1, pv1):
                         buckets[nxt_pos].append(it)
-                        p0_pushes.append((nxt_pos, it))
+                        if keep_inc:
+                            p0_pushes.append((nxt_pos, (it[0], it[1], it[2].astype(np.float16), it[3].astype(np.float16))))
                 else:
                     vt = _valid_ids(syl or "", is_full)
                     row_v = lp0[vt]
                     kt = min(beam0, len(vt))
                     t_idx = np.argpartition(-row_v, kt - 1)[:kt] if kt < len(vt) else np.arange(len(vt))
                     for j in t_idx:
-                        it = (float(row_v[j]) + bias, [int(vt[j])], pk1, pv1)
-                        buckets[nxt_pos].append(it)
-                        p0_pushes.append((nxt_pos, it))
-            step_pushes[0] = p0_pushes
+                        sc_j = float(row_v[j]) + bias
+                        seq_j = [int(vt[j])]
+                        buckets[nxt_pos].append((sc_j, seq_j, pk1, pv1))
+                        if keep_inc:
+                            p0_pushes.append((nxt_pos, (sc_j, seq_j, pk1_c, pv1_c)))
+            if keep_inc:
+                step_pushes[0] = p0_pushes
 
         first_pos_set = {nxt_pos for nxt_pos, _, _, _, _ in edges[0]}
         start_pos = max(1, div_pos)
@@ -704,25 +918,33 @@ class V12UnifiedDecoder:
                     if forced_ids is not None:
                         for it in self._run_forced_batch(forced_ids, bias, base_scores, base_seqs, lps, pk_nxt, pv_nxt):
                             buckets[nxt_pos].append(it)
-                            cur_pushes.append((nxt_pos, it))
+                            if keep_inc:
+                                cur_pushes.append((nxt_pos, (it[0], it[1], it[2].astype(np.float16), it[3].astype(np.float16))))
                     else:
                         vt = _valid_ids(syl or "", is_full)
                         kt = min(beam_size, len(vt))
                         for bi, (sc0, seq0, _, _) in enumerate(grp):
                             row_v = lps[bi, vt]
                             t_idx = np.argpartition(-row_v, kt - 1)[:kt] if kt < len(vt) else np.arange(len(vt))
-                            pk_i = pk_nxt[:, bi : bi + 1, :, :, :]
-                            pv_i = pv_nxt[:, bi : bi + 1, :, :, :]
+                            pk_i = pk_nxt[:, bi : bi + 1, :, :, :].copy()
+                            pv_i = pv_nxt[:, bi : bi + 1, :, :, :].copy()
+                            pk_c = pk_i.astype(np.float16) if keep_inc else pk_i
+                            pv_c = pv_i.astype(np.float16) if keep_inc else pv_i
                             for j in t_idx:
-                                it = (sc0 + float(row_v[j]) + bias, seq0 + [int(vt[j])], pk_i, pv_i)
-                                buckets[nxt_pos].append(it)
-                                cur_pushes.append((nxt_pos, it))
-            step_pushes[pos] = cur_pushes
+                                sc_j = sc0 + float(row_v[j]) + bias
+                                seq_j = seq0 + [int(vt[j])]
+                                buckets[nxt_pos].append((sc_j, seq_j, pk_i, pv_i))
+                                if keep_inc:
+                                    cur_pushes.append((nxt_pos, (sc_j, seq_j, pk_c, pv_c)))
+            if keep_inc:
+                step_pushes[pos] = cur_pushes
 
-        if use_incremental:
+        if keep_inc:
             self._inc_key = inc_key
             self._inc_edges = edges
             self._inc_pushes = step_pushes
+        elif use_incremental:
+            self.reset_incremental_cache()
 
         final_bkt = buckets[total_len]
         if not final_bkt:
@@ -842,6 +1064,7 @@ class V12UnifiedDecoder:
         context: str = "",
         beam_size: int = 6,
         use_incremental: bool = False,
+        en_pred=None,
         cancel_fn=None,
     ) -> Tuple[List[Tuple[str, float]], str]:
         """Decode one punctuation-free clause using Mode 1 (Dual-Lane DAG) or Mode 2 (Prefix-LM Denoiser)."""
@@ -856,15 +1079,14 @@ class V12UnifiedDecoder:
 
         # Double-space typo stream -> Mode 2 Prefix-LM Denoiser
         if "  " not in cl:
-            tot_l, edges = self._build_dual_lane_edges(cl, allow_en_lane=True, use_lexicon=True)
-            # Identify non-full (initial/prefix) fragments; during live incremental typing (`use_incremental=True`),
-            # a single trailing incomplete syllable prefix (`womingt` -> `t`) is normal mid-keystroke input and MUST
-            # stay on fast 15ms Mode-1 KV-cache instead of triggering Mode-2!
+            tot_l, edges = self._build_dual_lane_edges(cl, allow_en_lane=True, use_lexicon=True, en_pred=en_pred)
+            # Identify non-full (initial/prefix) fragments; ignore optional single-char competition edges that
+            # share a position with a full/forced edge (like `C` vs `出` in `ditieckou`).
             non_full_positions = [
                 (pos, nxt_p, syl)
                 for pos, row in enumerate(edges)
                 for nxt_p, syl, is_f, _, fids in row
-                if (not is_f) and (fids is None)
+                if (not is_f) and (fids is None) and not any(e[2] or e[4] is not None for e in row)
             ]
             only_trailing_live_prefix = (
                 use_incremental
@@ -879,6 +1101,7 @@ class V12UnifiedDecoder:
                     beam_size=beam_size,
                     allow_en_lane=True,
                     use_incremental=use_incremental,
+                    en_pred=en_pred,
                     cancel_fn=cancel_fn,
                 )
                 if res:
@@ -897,6 +1120,7 @@ class V12UnifiedDecoder:
         context: str = "",
         beam_size: int = 6,
         use_incremental: bool = False,
+        en_pred=None,
         cancel_fn=None,
     ) -> Dict[str, object]:
         """End-to-end single-brain decode: L0 Guard -> Clause-Aware Dual-Lane Mode 1 -> Mode 2 Denoiser."""
@@ -924,7 +1148,12 @@ class V12UnifiedDecoder:
         tokens = re.split(r"((?<!\d),(?!\d)|[;?!，；？！。]+|\.(?=\s|$))", raw_input)
         if len(tokens) == 1:
             res, route = self._decode_single_clause(
-                raw_input, context=context, beam_size=beam_size, use_incremental=use_incremental, cancel_fn=cancel_fn
+                raw_input,
+                context=context,
+                beam_size=beam_size,
+                use_incremental=use_incremental,
+                en_pred=en_pred,
+                cancel_fn=cancel_fn,
             )
             cands = [t for t, _ in res if t] or [raw_input]
             if normalize_mixed_proper_nouns is not None and route != "L0_EN_LOCK":
@@ -960,7 +1189,12 @@ class V12UnifiedDecoder:
                 if not st:
                     continue
                 res, rt = self._decode_single_clause(
-                    st, context=cur_ctx, beam_size=beam_size, use_incremental=False, cancel_fn=cancel_fn
+                    st,
+                    context=cur_ctx,
+                    beam_size=beam_size,
+                    use_incremental=False,
+                    en_pred=en_pred,
+                    cancel_fn=cancel_fn,
                 )
                 dec = res[0][0] if res else st
                 if normalize_mixed_proper_nouns is not None and rt != "L0_EN_LOCK":

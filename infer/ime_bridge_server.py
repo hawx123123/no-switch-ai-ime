@@ -179,6 +179,8 @@ class ImeBridgeServer:
         enc_l = int(getattr(engine, "cfg", {}).get("enc_layers", 4)) if getattr(engine, "is_v9", False) else 0
         if getattr(engine, "is_v12", False):
             self.model_tag = "v12.0-SingleBrain"
+        elif getattr(engine, "v12_decoder", None) is not None and getattr(engine, "uer_reranker", None) is not None:
+            self.model_tag = "v12.2-BilingualTriEngine-v12+UER102M+v9"
         elif getattr(engine, "charlm_decoder", None) is not None and getattr(engine, "uer_reranker", None) is not None:
             self.model_tag = "v12.1-TriEngine-v11+UER102M+v9"
         elif getattr(engine, "charlm_decoder", None) is not None:
@@ -248,12 +250,12 @@ class ImeBridgeServer:
                 pass
 
         # ---- Strict Google-Pinyin-Grade Basic IME Hygiene for 1-Syllable & 2-Syllable Clean Pure Pinyin ----
-        # Eliminates noisy neural beam hallucinations (`"你好`, `你好 A`, `罪/4 组` on `zu`, `足看` on `zuka`)
+        # Eliminates noisy neural beam hallucinations (`"你好`, `你好 A`, `罪/4 组` on `zu`, `足看` on `zuka`, `3 之一` on `zhiyi`)
         # and guarantees 10 full pages (70 candidates) of exact-pinyin words + single characters in native TSF shells!
         rime_eng = getattr(self.engine, "rime_engine", None)
         if (
             rime_eng is not None
-            and route not in ("L1_JIANPIN_IDIOM_POETRY", "L0_EN_PREFIX", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
+            and route not in ("L1_JIANPIN_IDIOM_POETRY", "L0_EN_PREFIX", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and core.isascii()
             and core.islower()
             and len(core) <= 28

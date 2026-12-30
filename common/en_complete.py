@@ -39,8 +39,8 @@ CURATED_CASED_WORDS: List[str] = [
     # Games
     "Valorant", "Counter-Strike", "Overwatch", "Minecraft", "Elden Ring", "Cyberpunk", "Steam",
     "PlayStation", "Xbox", "Switch", "Genshin",
-    # Office / Work
-    "Excel", "PowerPoint", "Word", "Outlook", "OneNote", "Jira", "Confluence", "Trello",
+    # Office / Work / Common Everyday
+    "hello", "Excel", "PowerPoint", "Word", "Outlook", "OneNote", "Jira", "Confluence", "Trello",
     "Meeting Notes", "Deadline", "Feedback", "Standup", "Kickoff", "Review", "Schedule",
     "Presentation", "Document", "Spreadsheet", "Benchmark", "Performance", "Configuration",
 ]

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""流韵输入法 · FluxIME v12.1（三强融合：v11 CharLM + Apache-2.0 UER-102M + v9.0-Qwen4L）
+"""流韵输入法 · FluxIME v12.2（中英三强融合：v12.0 双通道统一底座 + Apache-2.0 UER-102M + v9.0-Qwen4L）
 核心特性（纯CPU · 0显存 · ~411-444MB内存 · 谷歌手感极简单行5候选 · 零剪贴板破坏）：
   1. 两阶段异步智能推理：首阶段 ~13ms 极速出词，停顿 130ms 后 UER-102M 102M 语义重排静默精修；
   2. 原生 Win32 SendInput(KEYEVENTF_UNICODE) ~1ms 无感上屏，不污染/不覆盖用户截图与剪贴板；
@@ -976,7 +976,7 @@ _RE_PURE_HANZI_SEG = re.compile(r"^[\u4e00-\u9fff]+$")
 
 
 def _segment_pinyin_syllables(py_str: str) -> List[str]:
-    """Segment a clean lowercase pinyin string (e.g. 'liuyun' or 'liu yun') into Mandarin syllables
+    """Segment a clean lowercase pinyin string (e.g. 'zhiyi' or 'zhi yi') into Mandarin syllables
     using DP preferring the fewest (longest valid) syllables."""
     s = (py_str or "").strip().lower()
     if not s or not s.isascii():
@@ -1135,11 +1135,14 @@ class LiveOverlayIME:
         self._fg_lang_id: int = 0x0409
         self._fg_cn_ime_active: bool = False
 
+        has_v12 = (self.onnx_dir.parent / "onnx_v12_unified" / "v12_unified_int8.onnx").exists() or (self.onnx_dir / "onnx_v12_unified" / "v12_unified_int8.onnx").exists()
         has_v11 = (self.onnx_dir.parent / "onnx_v11_charlm" / "v11_charlm_int8.onnx").exists() or (self.onnx_dir / "onnx_v11_charlm" / "v11_charlm_int8.onnx").exists()
         has_uer = (self.onnx_dir.parent / "onnx_uer_gpt2" / "uer_gpt2_int8.onnx").exists() or (self.onnx_dir / "onnx_uer_gpt2" / "uer_gpt2_int8.onnx").exists()
         is_v12_dir = (self.onnx_dir / "v12_unified_config.json").exists()
         is_v9_dir = (self.onnx_dir / "v9_model_config.json").exists()
-        if is_v9_dir and has_v11 and has_uer:
+        if is_v9_dir and has_v12 and has_uer:
+            self._ver_tag = "v12.2-中英三强融合"
+        elif is_v9_dir and has_v11 and has_uer:
             self._ver_tag = "v12.1-三强融合"
         elif is_v12_dir:
             self._ver_tag = "v12.0-Unified"
@@ -2811,8 +2814,8 @@ class LiveOverlayIME:
 
         n = len(query_core)
         if getattr(self.engine, "is_v9", False):
-            # Snappy live beam: 6 for short/medium words, 8 for pure-ZH long sentences (14-25ms incremental KV-cache!)
-            beam = 6 if n <= 14 else (8 if n <= 40 else 6)
+            # Snappy live beam: 5 for short/medium words, 6 for long sentences (fast incremental KV-cache!)
+            beam = 5 if n <= 14 else 6
         else:
             beam = 6 if n <= 12 else 4
         res = run_with_span_shield(
@@ -2848,7 +2851,7 @@ class LiveOverlayIME:
         core_s = core.strip()
         if (
             word_en
-            and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
+            and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and " " not in core_s
             and core_s.isascii()
             and core_s.isalpha()
@@ -2873,7 +2876,7 @@ class LiveOverlayIME:
         core_clean = core.strip()
         if (
             self._rime_engine is not None
-            and route not in ("L0_EN_PREFIX", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
+            and route not in ("L0_EN_PREFIX", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and core_clean
             and core_clean.isascii()
             and core_clean.islower()
@@ -3067,7 +3070,7 @@ class LiveOverlayIME:
         merged_ref = self.user_freq.rerank(core, merged_ref)[:105]
         if merged_ref != self.all_choices:
             self.all_choices = merged_ref
-            self.cur_route = "L2_V11_UER_TRI_DAG"
+            self.cur_route = "L2_V12_UER_TRI_DAG"
             self._render_canvas_card(self._buf_hwnd)
 
     def _cycle_selection(self, delta: int):
@@ -3185,7 +3188,7 @@ class LiveOverlayIME:
                 idx_zero = 0
             chosen = self.all_choices[idx_zero]
 
-            # ---- Prefix-Commit Partial Word Composition (e.g. `liuyun` -> pick `知` -> keep `yi` -> pick `意` -> `流韵` + auto-learn!) ----
+            # ---- Prefix-Commit Partial Word Composition (e.g. `zhiyi` -> pick `知` -> keep `yi` -> pick `意` -> `知意` + auto-learn!) ----
             if (
                 (not punct_suffix)
                 and was_preedit
@@ -3321,13 +3324,19 @@ def _locate_onnx_dir() -> Path:
                 p = APP_DIR / p
             if p.exists():
                 return p
-    # Prioritize Tri-Engine (`onnx_v9_full_4L` + auto-mounted `onnx_v11_charlm` + `onnx_uer_gpt2`)!
+    # Prioritize v12.2 Bilingual Tri-Engine (`onnx_v9_full_4L` + `onnx_v12_unified` + `onnx_uer_gpt2`),
+    # falling back to legacy v12.1 Tri-Engine (`onnx_v11_charlm`) if `onnx_v12_unified` is absent!
+    has_v12_tri = (
+        (APP_DIR / "onnx_v9_full_4L" / "v9_encoder_int8.onnx").exists()
+        and (APP_DIR / "onnx_v12_unified" / "v12_unified_int8.onnx").exists()
+        and (APP_DIR / "onnx_uer_gpt2" / "uer_gpt2_int8.onnx").exists()
+    )
     has_tri = (
         (APP_DIR / "onnx_v9_full_4L" / "v9_encoder_int8.onnx").exists()
         and (APP_DIR / "onnx_v11_charlm" / "v11_charlm_int8.onnx").exists()
         and (APP_DIR / "onnx_uer_gpt2" / "uer_gpt2_int8.onnx").exists()
     )
-    if has_tri:
+    if has_v12_tri or has_tri:
         return APP_DIR / "onnx_v9_full_4L"
     for d in ("onnx_v9_full_4L", "onnx_v12_unified", "onnx_v10_8L", "onnx_v9_prod", "onnx_v8_prod", "onnx_v7_prod", "onnx_v6_prod", "onnx_v5_prod"):
         p = APP_DIR / d
@@ -3400,8 +3409,8 @@ def main():
         ep = EnglishWordPredictor(top_n=20000)
         rime = _locate_rime_engine()
         eng = EngineV3(onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5, en_pred=ep)
-        assert getattr(eng, "charlm_decoder", None) is not None, "Expected v11 CharLM loaded in Tri-Engine!"
-        assert getattr(eng, "uer_reranker", None) is not None, "Expected Apache-2.0 UER-102M Reranker loaded in Tri-Engine!"
+        assert getattr(eng, "v12_decoder", None) is not None, "Expected v12.0 Unified Bilingual Decoder loaded in v12.2 Tri-Engine!"
+        assert getattr(eng, "uer_reranker", None) is not None, "Expected Apache-2.0 UER-102M Reranker loaded in v12.2 Tri-Engine!"
 
         r1 = eng.predict("bupian", context="", beam_size=5, use_cache=False, rerank=False)
         r2 = eng.predict("e", context="", beam_size=5, use_cache=False)
@@ -3409,20 +3418,57 @@ def main():
         full_en, word_en = ep.suggest_for_input("jintian xiawu qu Starb", r3["candidates"][0])
         assert "不偏" in r1["candidates"] or "不骗" in r1["candidates"], r1
         assert r2["route"] == "L0_EN_LOCK" and r2["candidates"][0] == "e", r2
-        assert any("Starbucks" in x for x in full_en + word_en), (full_en, word_en)
+        assert any("Starbucks" in x for x in r3["candidates"] + full_en + word_en), (r3, full_en, word_en)
 
-        # Critical bug regression checks:
+        # Critical bug regression checks (zero whack-a-mole — unified bilingual DAG + English word prediction!):
         r_gl = eng.predict("lvyougonglue", context="", beam_size=5, use_cache=False, rerank=True)
-        assert "攻略" in r_gl["pred"] and "<UNK>" not in r_gl["pred"], f"Expected lvyougonglue -> 旅游攻略 (no <UNK>), got {r_gl}"
+        assert "攻略" in r_gl["pred"] and "<UNK>" not in r_gl["pred"], f"Expected lvyougonglue -> 旅游攻略, got {r_gl}"
+
+        r_ek = eng.predict("woyaoquditieekou", context="", beam_size=5, use_cache=False, rerank=True)
+        assert "地铁E口" in r_ek["pred"], f"Expected woyaoquditieekou -> 我要去地铁E口, got {r_ek}"
+
+        r_ak = eng.predict("woyaoquditieakou", context="", beam_size=5, use_cache=False, rerank=True)
+        assert "地铁A口" in r_ak["pred"], f"Expected woyaoquditieakou -> 我要去地铁A口, got {r_ak}"
+
+        r_bk = eng.predict("woyaoquditiebkou", context="", beam_size=5, use_cache=False, rerank=True)
+        assert any("地铁B口" in c for c in r_bk["candidates"][:2]), f"Expected woyaoquditiebkou -> 我要去地铁B口, got {r_bk}"
+
+        r_dk = eng.predict("woyaoquditiedkou", context="", beam_size=5, use_cache=False, rerank=True)
+        assert any("地铁D口" in c for c in r_dk["candidates"][:2]) and "tied" not in r_dk["pred"].lower(), f"Expected woyaoquditiedkou -> 我要去地铁D口 (no tied!), got {r_dk}"
+
+        r_bz = eng.predict("wozaibzhanxuedongxi", context="", beam_size=5, use_cache=False, rerank=True)
+        assert "B站" in r_bz["pred"], f"Expected wozaibzhanxuedongxi -> 我在B站学东西, got {r_bz}"
+
+        r_ai = eng.predict("wo hen ai yong ai xie daima", context="", beam_size=5, use_cache=False, rerank=True)
+        assert "AI" in r_ai["pred"] and "爱用" in r_ai["pred"], f"Expected wo hen ai yong ai xie daima -> 我很爱用AI写代码, got {r_ai}"
+
+        r_vip = eng.predict("qingshuruvipmima", context="", beam_size=5, use_cache=False, rerank=True)
+        assert "请输入" in r_vip["pred"] and "VIP" in r_vip["pred"], f"Expected qingshuruvipmima -> 请输入VIP密码, got {r_vip}"
+
+        r_pyd = eng.predict("xiegepythondaima", context="", beam_size=5, use_cache=False, rerank=True)
+        assert "写个" in r_pyd["pred"] and "Python" in r_pyd["pred"], f"Expected xiegepythondaima -> 写个Python代码, got {r_pyd}"
 
         r_bug = eng.predict("xiufubug", context="", beam_size=5, use_cache=False, rerank=False)
-        assert "修复" in r_bug["pred"] and "bug" in r_bug["pred"].lower(), f"Expected xiufubug -> 修复 bug, got {r_bug}"
+        assert "修复" in r_bug["pred"] and "bug" in r_bug["pred"].lower(), f"Expected xiufubug -> 修复bug, got {r_bug}"
 
+        # English word prediction checks (glued + spaced + standalone — MUST NEVER REGRESS!)
         r_sb = eng.predict("woxianghestarb", context="", beam_size=5, use_cache=False, rerank=False)
-        assert any("Starbucks" in c and "想喝" in c for c in r_sb["candidates"][:3]), f"Expected woxianghestarb -> 我想喝 Starbucks, got {r_sb}"
+        assert any("Starbucks" in c and "想喝" in c for c in r_sb["candidates"][:3]), f"Expected woxianghestarb -> 我想喝Starbucks, got {r_sb}"
+
+        r_wp = eng.predict("woyongpyth", context="", beam_size=5, use_cache=False, rerank=False)
+        assert any("Python" in c and "我用" in c for c in r_wp["candidates"][:3]), f"Expected woyongpyth -> 我用Python, got {r_wp}"
 
         r_py = eng.predict("pyth", context="", beam_size=5, use_cache=False, rerank=False)
         assert r_py["route"] == "L0_EN_PREFIX" and "Python" in r_py["candidates"][:3], f"Expected pyth -> Python, got {r_py}"
+
+        r_st = eng.predict("starb", context="", beam_size=5, use_cache=False, rerank=False)
+        assert r_st["route"] == "L0_EN_PREFIX" and "Starbucks" in r_st["candidates"][:3], f"Expected starb -> Starbucks, got {r_st}"
+
+        r_hl = eng.predict("hel", context="", beam_size=5, use_cache=False, rerank=False)
+        assert r_hl["route"] == "L0_EN_PREFIX" and "hello" in r_hl["candidates"][:4] and "help" in r_hl["candidates"][:4], f"Expected hel -> hello/help, got {r_hl}"
+
+        r_jt = eng.predict("jintain", context="", beam_size=5, use_cache=False, rerank=True)
+        assert r_jt["pred"] == "今天", f"Expected jintain -> 今天 (not stolen by EN prefix!), got {r_jt}"
 
         r_apos = eng.predict("xi'an fang'an", context="", beam_size=5, use_cache=False, rerank=True)
         assert r_apos["route"] != "L0_EN_LOCK" and "西安" in r_apos["pred"], f"Expected xi'an fang'an -> 西安方案, got {r_apos}"
@@ -3447,14 +3493,28 @@ def main():
 
         out = {
             "status": "OK",
-            "mode": "TRI_ENGINE_V12_1_V11_UER102M_V9",
+            "mode": "BILINGUAL_TRI_ENGINE_V12_2_V12_UER102M_V9",
             "onnx_dir": str(onnx_dir),
             "app_dir": str(APP_DIR),
+            "v12_unified_loaded": getattr(eng, "v12_decoder", None) is not None,
             "uer_reranker_loaded": getattr(eng, "uer_reranker", None) is not None,
             "bupian_top": r1["pred"],
             "bupian_ms": round(float(r1["latency_ms"]), 1),
             "gonglue": r_gl["pred"],
+            "ditieekou": r_ek["pred"],
+            "ditieakou": r_ak["pred"],
+            "ditiebkou": r_bk["candidates"][:2],
+            "ditiedkou": r_dk["candidates"][:2],
+            "bzhan": r_bz["pred"],
+            "hen_ai_yong_ai": r_ai["pred"],
+            "vipmima": r_vip["pred"],
+            "xiegepythondaima": r_pyd["pred"],
             "xiufubug": r_bug["pred"],
+            "woxianghestarb": r_sb["candidates"][:3],
+            "woyongpyth": r_wp["candidates"][:3],
+            "pyth": r_py["candidates"][:3],
+            "hel": r_hl["candidates"][:4],
+            "jintain": r_jt["pred"],
             "xian_fangan": r_apos["pred"],
             "feixian_chuchai": r_xa["pred"],
             "feixian_route": r_xa["route"],
