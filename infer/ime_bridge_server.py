@@ -253,7 +253,7 @@ class ImeBridgeServer:
         rime_eng = getattr(self.engine, "rime_engine", None)
         if (
             rime_eng is not None
-            and route != "L1_JIANPIN_IDIOM_POETRY"
+            and route not in ("L1_JIANPIN_IDIOM_POETRY", "L0_EN_PREFIX", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and core.isascii()
             and core.islower()
             and len(core) <= 28

@@ -22,6 +22,7 @@ CURATED_CASED_WORDS: List[str] = [
     "Latte", "Matcha", "Brunch", "Croissant", "Benedict", "McDonald's", "KFC", "Subway", "IKEA",
     "Uniqlo", "Nike", "Adidas", "Tesla", "Xiaomi", "Huawei", "Samsung", "Sony", "Nintendo",
     # AI & Modern Tech (2024-2026)
+    "Apple", "Google", "Microsoft", "Amazon", "Meta", "ByteDance", "Alibaba", "Tencent",
     "Gemini", "ChatGPT", "OpenAI", "Claude", "DeepSeek", "Anthropic", "Midjourney", "Perplexity",
     "Copilot", "Cursor", "Ollama", "HuggingFace", "ModelScope", "ComfyUI", "Stable Diffusion",
     "PyTorch", "TensorFlow", "ONNX", "CUDA", "NumPy", "Pandas", "OpenCV", "FastAPI", "LangChain",
@@ -122,20 +123,32 @@ class EnglishWordPredictor:
         full_sug: List[str] = []
         word_sug: List[str] = []
 
-        # 1. Trailing English prefix autocompletion (e.g. `jintian qu Starb` -> `今天去 Starbucks`, `Starb` -> `Starbucks`)
-        m = _RE_TRAILING_ASCII.search(raw_input.strip())
-        if m:
-            pref = m.group(1)
-            words = self.predict_word(pref, limit=limit)
+        # 1. Trailing English prefix autocompletion:
+        #    Check raw_input first (`jintian qu Starb`, `Starb`), AND ALSO check trailing ASCII of `top1_pred`
+        #    so glued mixed inputs like `woxiangheStarb` -> `我想喝 Starb` still trigger `我想喝 Starbucks`!
+        raw_s = raw_input.strip()
+        m = _RE_TRAILING_ASCII.search(raw_s)
+        pref = m.group(1) if m else ""
+        words = self.predict_word(pref, limit=limit) if pref else []
+
+        if (not words) and top1_pred:
+            m2 = _RE_TRAILING_ASCII.search(top1_pred.strip())
+            if m2:
+                pref2 = m2.group(1)
+                words2 = self.predict_word(pref2, limit=limit)
+                if words2:
+                    pref = pref2
+                    words = words2
+
+        if words:
             word_sug.extend(words)
-            if words and top1_pred:
-                # If top1_pred ends with the exact typed prefix (case-insensitive), build completed full sentence!
-                if top1_pred.lower().endswith(pref.lower()):
-                    stem = top1_pred[: len(top1_pred) - len(pref)]
-                    for w in words[:2]:
-                        cand = stem + w
-                        if cand != top1_pred and cand not in full_sug:
-                            full_sug.append(cand)
+            if top1_pred and pref and top1_pred.rstrip().lower().endswith(pref.lower()):
+                t_r = top1_pred.rstrip()
+                stem = t_r[: len(t_r) - len(pref)]
+                for w in words[:2]:
+                    cand = stem + w
+                    if cand != top1_pred and cand not in full_sug:
+                        full_sug.append(cand)
 
         # 2. Bilingual Chinese -> English brand alias (e.g. `星巴克` -> `Starbucks`)
         if top1_pred:

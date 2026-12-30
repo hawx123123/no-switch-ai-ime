@@ -21,6 +21,7 @@ import onnxruntime as ort
 
 from common.cased_wp import CasedWordPieceTokenizer
 from common.domain_lexicon import DomainLexiconManager
+from common.en_complete import EnglishWordPredictor
 from common.jianpin_index import JianpinIdiomPoetryIndex
 from common.l0_guard import CODE_KEYWORDS, STRONG_EN_WORDS, check_l0_passthrough
 from common.norm_eval import is_hallucination
@@ -162,6 +163,83 @@ def _find_glued_en_split(s: str, vp: set) -> Optional[Tuple[str, str, str]]:
     return (best[1], best[2], best[3])
 
 
+def _find_glued_en_prefix_split(
+    s: str, vp: set, en_pred: Optional[EnglishWordPredictor]
+) -> Optional[Tuple[str, str, List[str]]]:
+    """Detect a Chinese pinyin prefix followed by an unfinished English/brand word prefix at the tail
+    (glued OR spaced: `woxianghestarb` -> (`woxianghe`, `starb`, ['Starbucks']),
+    `woxianghe starb` -> (`woxianghe`, `starb`, ['Starbucks']),
+    `woyongpyth` -> (`woyong`, `pyth`, ['Python']),
+    `woxiangheStarb` -> (`woxianghe`, `Starb`, ['Starbucks'])).
+    Strictly requires `left_py` to be 100% valid full-syllable pinyin and `tail_en` to be non-pinyin
+    with a genuine English prefix match in `en_pred` (zero false positives on `nihaowsm` / `jintain`!)."""
+    if en_pred is None or not s or len(s) < 5:
+        return None
+    s_strip = s.strip()
+    if not s_strip.isascii():
+        return None
+    if not all(("a" <= ch.lower() <= "z") or ch in (" ", "'") for ch in s_strip):
+        return None
+
+    # Case A: Spaced tail (`woxianghe starb`, `wo yong pyth`)
+    if " " in s_strip:
+        parts = [p for p in s_strip.split(" ") if p]
+        if len(parts) >= 2:
+            tail = parts[-1]
+            left_parts = parts[:-1]
+            if 3 <= len(tail) <= 16 and tail.isalpha():
+                tail_low = tail.lower()
+                left_low_parts = [p.lower() for p in left_parts]
+                if (
+                    all(p.isalpha() for p in left_low_parts)
+                    and _is_full_pinyin_parts(left_low_parts, vp)
+                    and (not _is_full_pinyin_parts([tail_low], vp))
+                ):
+                    preds = en_pred.predict_word(tail, limit=3)
+                    if preds:
+                        return (" ".join(left_low_parts), tail, preds)
+        return None
+
+    # Case B: Glued (`woxianghestarb`, `woxiangheStarb`, `woyongpyth`, `woyongcurs`, `dakaifigm`)
+    if not s_strip.isalpha():
+        return None
+    s_low = s_strip.lower()
+    n = len(s_low)
+    fwd = [False] * (n + 1)
+    fwd[0] = True
+    for i in range(n):
+        if not fwd[i]:
+            continue
+        for j in range(i + 1, min(n, i + 6) + 1):
+            if s_low[i:j] in vp:
+                fwd[j] = True
+
+    # Try longest valid English tail first (len 3..14) where prefix 0..i is 100% valid full pinyin
+    # Require curated brands/tech (`rank < 500`) or top-1800 common English words (`rank < 2000` at len >= 4)
+    # so Chinese typos like `jintain` (`jin` + `tain` -> `tainted`, rank > 10000) NEVER misfire!
+    for i in range(2, n - 2):
+        if not fwd[i]:
+            continue
+        tail_orig = s_strip[i:]
+        tail_low = s_low[i:]
+        if len(tail_low) < 3 or len(tail_low) > 14:
+            continue
+        if _is_full_pinyin_parts([tail_low], vp):
+            continue
+        preds = en_pred.predict_word(tail_orig, limit=3)
+        if not preds:
+            continue
+        top_k = preds[0].lower()
+        rank = en_pred._vocab.get(top_k, ("", 99999))[1]
+        if tail_orig.islower():
+            if len(tail_low) == 3 and rank >= 500:
+                continue
+            if len(tail_low) >= 4 and rank >= 2000:
+                continue
+        return (s_low[:i], tail_orig, preds)
+    return None
+
+
 def _is_full_pinyin_parts(parts: List[str], vp: set) -> bool:
     for part in parts:
         n = len(part)
@@ -187,10 +265,12 @@ def _looks_english_token(tok: str) -> bool:
     return False
 
 
-def _classify_charlm_route(text: str, charlm) -> str:
+def _classify_charlm_route(text: str, charlm, en_pred: Optional[EnglishWordPredictor] = None) -> str:
     """Classify pure lowercase pinyin for Dual-Track v11/v12 CharLM routing:
       - 'FULL': 100% valid full-syllable Mandarin pinyin (len >= 4, zero typos/English)
       - 'FULL_PUNCT': multi-clause 100% valid full-syllable Mandarin pinyin separated by `, . ? ! ; :`
+      - 'GLUED_MIX': valid pinyin + complete embedded English word (`xiufubug`, `woyongpythonxiedaima`)
+      - 'GLUED_EN_PREFIX': valid pinyin + trailing unfinished English prefix (`woxianghestarb`, `woyongpyth`)
       - 'PARTIAL_JP': mixed full-syllable + initial-letter partial jianpin (e.g. `nihaowsm`, `wojtqchifan`)
       - 'FUZZY': clean pure-ZH sentence with a single localized 1-edit typo island (`jintain`, `zhogguo`)
       - '': route to fallback Seq2Seq (1-syl short words, mixed ZH+EN, CLI, code, heavy typos)
@@ -198,9 +278,15 @@ def _classify_charlm_route(text: str, charlm) -> str:
     s = (text or "").strip()
     if len(s) < 4 or len(s) > 140:
         return ""
-    if not s.isascii() or not s.islower():
+    if not s.isascii():
         return ""
     vp = charlm.valid_pinyin
+
+    # Mixed-case glued Chinese + English prefix (`woxiangheStarb`, `woyongPyth`) -> fast GLUED_EN_PREFIX!
+    if not s.islower():
+        if _find_glued_en_prefix_split(s, vp, en_pred) is not None:
+            return "GLUED_EN_PREFIX"
+        return ""
 
     # Punctuated pure-Chinese clauses (e.g. `woquxianlvyou,shunbiankankanbingmayong`)
     if any(ch in _ZH_PUNCT_MAP for ch in s):
@@ -253,6 +339,11 @@ def _classify_charlm_route(text: str, charlm) -> str:
     if _find_glued_en_split(s, vp) is not None:
         return "GLUED_MIX"
 
+    # Glued or spaced Chinese + trailing unfinished English prefix (`woxianghestarb`, `woxianghe starb`, `woyongpyth`)
+    # MUST run BEFORE PARTIAL_JP so `starb` is NEVER chopped into `水他人不`!
+    if _find_glued_en_prefix_split(s, vp, en_pred) is not None:
+        return "GLUED_EN_PREFIX"
+
     # Surgical 1-edit localized fuzzy-island check (`jintain`, `zhogguo`, `womingtianqushaghai`)
     if hasattr(charlm, "can_fuzzy_repair") and len(s) >= 6:
         if charlm.can_fuzzy_repair(s):
@@ -287,8 +378,10 @@ class EngineV3:
         domain_lexicon=None,
         uer_reranker=None,
         enable_uer_rerank: bool = True,
+        en_pred: Optional[EnglishWordPredictor] = None,
     ):
         self._infer_lock = threading.RLock()
+        self.en_pred = en_pred if en_pred is not None else EnglishWordPredictor(top_n=20000)
         self.onnx_dir = Path(onnx_dir)
         self.is_v12 = (
             V12UnifiedDecoder is not None
@@ -733,6 +826,44 @@ class EngineV3:
             elif jp_mode == "SECONDARY" and jp_cands:
                 jp_secondary = jp_cands
 
+        # 1.55 Standalone Non-Pinyin English Prefix Autocomplete (< 0.2 ms, BOTH Desktop Tray & TSF Shell!)
+        # Restores crisp prefix prediction (`pyth` -> `Python`, `starb` -> `Starbucks`, `hel` -> `help`/`hello`,
+        # `engl` -> `english`, `wor` -> `Word`/`work`/`world`) while leaving Chinese typos (`jintain`) & jianpin (`wsm`) untouched!
+        raw_s = raw_input.strip()
+        if (
+            self.en_pred is not None
+            and " " not in raw_s
+            and raw_s.isascii()
+            and raw_s.isalpha()
+            and 3 <= len(raw_s) <= 16
+            and (self.charlm_decoder is None or not _is_full_pinyin_parts([raw_s.lower()], self.charlm_decoder.valid_pinyin))
+        ):
+            # Do not steal a 1-edit Chinese typo like `jintain` (`今天`)!
+            is_zh_typo = (
+                raw_s.islower()
+                and len(raw_s) >= 6
+                and self.charlm_decoder is not None
+                and hasattr(self.charlm_decoder, "can_fuzzy_repair")
+                and self.charlm_decoder.can_fuzzy_repair(raw_s)
+            )
+            if not is_zh_typo:
+                en_hits = self.en_pred.predict_word(raw_s, limit=5)
+                if en_hits:
+                    top_rank = self.en_pred._vocab.get(en_hits[0].lower(), ("", 99999))[1]
+                    if (not raw_s.islower()) or top_rank < 3000:
+                        cands_out = [raw_s] + [w for w in en_hits if w != raw_s]
+                        res = {
+                            "pred": raw_s,
+                            "candidates": cands_out[: max(6, bs)],
+                            "route": "L0_EN_PREFIX",
+                            "reason": "en_word_prefix_predict",
+                            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            "cache_hit": False,
+                        }
+                        if use_cache:
+                            self._put_cache(cache_key, res)
+                        return res
+
         # 1.6 Single-Brain v12.0 Unified Dual-Mode Path (ONE 87 MB ONNX, ZERO v9.0, ZERO v11!)
         norm_in = normalize_neural_input(raw_input)
         if self.is_v12 and self.v12_decoder is not None:
@@ -788,8 +919,56 @@ class EngineV3:
         # 1.8 Dual-Track v11/v12 CharLM Pure-ZH, Punctuated-ZH, Surgical-Fuzzy & Partial-Jianpin Route (ZERO .gram!)
         # Keep double-space noisy/typo streams on typo-tolerant v9.0-4L; route clean/punctuated/1-edit pinyin to CharLM!
         if self.charlm_decoder is not None and ("  " not in raw_input):
-            clm_kind = _classify_charlm_route(norm_in, self.charlm_decoder)
-            if clm_kind == "GLUED_MIX":
+            clm_kind = _classify_charlm_route(norm_in, self.charlm_decoder, self.en_pred)
+            if clm_kind == "GLUED_EN_PREFIX":
+                sp_p = _find_glued_en_prefix_split(norm_in, self.charlm_decoder.valid_pinyin, self.en_pred)
+                if sp_p is not None:
+                    left_py, tail_en, en_preds = sp_p
+                    lr, _ = self.charlm_decoder.decode_pinyin_beam(
+                        left_py, context=context, beam_size=max(5, min(bs, 6)), eos_w=0.0, cancel_fn=cancel_fn, use_incremental=False
+                    )
+                    if cancel_fn is not None and cancel_fn():
+                        return {
+                            "pred": raw_input,
+                            "candidates": [raw_input],
+                            "route": "CANCELLED",
+                            "reason": "preempted_by_newer_keystroke",
+                            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            "cache_hit": False,
+                            "cancelled": True,
+                        }
+                    if self.uer_reranker is not None and len(lr) >= 2 and len(lr[0][0]) >= 3:
+                        fused_l = self.uer_reranker.fuse_v11_candidates(context, lr, top_k=5, margin_skip=6.0, cancel_fn=cancel_fn)
+                        if fused_l:
+                            lr = fused_l
+                    left_cands = [t for t, _ in lr[:4] if t] if lr else [""]
+                    top_en = en_preds[0]
+                    cands_out: List[str] = []
+                    for lc in left_cands[:2]:
+                        v = f"{lc} {top_en}".strip()
+                        if v and v not in cands_out:
+                            cands_out.append(v)
+                    for w_en in en_preds[1:2]:
+                        v = f"{left_cands[0]} {w_en}".strip()
+                        if v and v not in cands_out:
+                            cands_out.append(v)
+                    raw_tail_v = f"{left_cands[0]} {tail_en}".strip()
+                    if raw_tail_v and raw_tail_v not in cands_out:
+                        cands_out.append(raw_tail_v)
+                    if raw_input not in cands_out:
+                        cands_out.append(raw_input)
+                    res = {
+                        "pred": cands_out[0],
+                        "candidates": cands_out[: max(6, bs)],
+                        "route": "L2_V11_CHARLM_GLUED_EN_PREFIX",
+                        "reason": "v11_charlm_glued_en_prefix",
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "cache_hit": False,
+                    }
+                    if use_cache:
+                        self._put_cache(cache_key, res)
+                    return res
+            elif clm_kind == "GLUED_MIX":
                 sp = _find_glued_en_split(norm_in, self.charlm_decoder.valid_pinyin)
                 if sp is not None:
                     left_py, disp_en, right_py = sp

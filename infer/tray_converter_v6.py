@@ -54,7 +54,7 @@ from common.ime_extras import (
     expand_v_and_shortcuts,
     suggest_emojis,
 )
-from common.l0_guard import VALID_PINYIN
+from common.l0_guard import VALID_PINYIN, can_segment_pinyin
 from common.norm_eval import has_cjk
 from common.settings_store import SettingsStore
 from common.span_shield import restore_cli_flag_spacing, run_with_span_shield
@@ -1961,7 +1961,7 @@ class LiveOverlayIME:
             try:
                 t0 = time.perf_counter()
                 rime = _locate_rime_engine()
-                eng = EngineV3(self.onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5)
+                eng = EngineV3(self.onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5, en_pred=self.en_pred)
                 eng.predict("bupian", context="", beam_size=5, use_cache=False, rerank=False)
                 ms = (time.perf_counter() - t0) * 1000
                 self.engine = eng
@@ -2825,7 +2825,7 @@ class LiveOverlayIME:
         raw_cands = list(res.get("candidates", [core]))
         scored_cands: List[Tuple[str, float]] = list(res.get("scored_cands") or [])
 
-        if route == "L0_EN_LOCK":
+        if route in ("L0_EN_LOCK", "L0_EN_PREFIX"):
             cands = raw_cands
         else:
             cands = []
@@ -2841,18 +2841,39 @@ class LiveOverlayIME:
             cands = cands or [core]
 
         top1 = cands[0]
-        full_en, word_en = self.en_pred.suggest_for_input(core, top1)
-        merged: List[str] = [top1]
-        seen2 = {top1}
-        for x in (full_en + word_en[:3] + cands[1:]):
-            if x and x not in seen2:
-                seen2.add(x)
-                merged.append(x)
+        full_en, word_en = self.en_pred.suggest_for_input(core, top1, limit=5)
+
+        # Standalone non-pinyin English prefix fast promotion (e.g. `pyth` -> `1.pyth 2.Python`, `starb` -> `1.starb 2.Starbucks`,
+        # `hel` -> `1.hel 2.help 3.held 4.hello`, `engl` -> `1.engl 2.english`) without hurting Chinese typos (`jintain`) or jianpin (`wsm`)!
+        core_s = core.strip()
+        if (
+            word_en
+            and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
+            and " " not in core_s
+            and core_s.isascii()
+            and core_s.isalpha()
+            and len(core_s) >= 3
+            and (not can_segment_pinyin(core_s.lower()))
+        ):
+            merged = [core_s]
+            seen2 = {core_s}
+            for x in (word_en[:4] + cands):
+                if x and x not in seen2:
+                    seen2.add(x)
+                    merged.append(x)
+        else:
+            merged = [top1]
+            seen2 = {top1}
+            for x in (full_en + word_en[:3] + cands[1:]):
+                if x and x not in seen2:
+                    seen2.add(x)
+                    merged.append(x)
 
         # Full multi-page dictionary homophone & single-character recall (up to 105 candidates!)
         core_clean = core.strip()
         if (
             self._rime_engine is not None
+            and route not in ("L0_EN_PREFIX", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and core_clean
             and core_clean.isascii()
             and core_clean.islower()
@@ -3164,7 +3185,7 @@ class LiveOverlayIME:
                 idx_zero = 0
             chosen = self.all_choices[idx_zero]
 
-            # ---- Prefix-Commit Partial Word Composition (e.g. `liuyun` -> pick `流` -> keep `yun` -> pick `韵` -> `流韵` + auto-learn!) ----
+            # ---- Prefix-Commit Partial Word Composition (e.g. `liuyun` -> pick `知` -> keep `yi` -> pick `意` -> `流韵` + auto-learn!) ----
             if (
                 (not punct_suffix)
                 and was_preedit
@@ -3378,7 +3399,7 @@ def main():
 
         ep = EnglishWordPredictor(top_n=20000)
         rime = _locate_rime_engine()
-        eng = EngineV3(onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5)
+        eng = EngineV3(onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5, en_pred=ep)
         assert getattr(eng, "charlm_decoder", None) is not None, "Expected v11 CharLM loaded in Tri-Engine!"
         assert getattr(eng, "uer_reranker", None) is not None, "Expected Apache-2.0 UER-102M Reranker loaded in Tri-Engine!"
 
@@ -3396,6 +3417,12 @@ def main():
 
         r_bug = eng.predict("xiufubug", context="", beam_size=5, use_cache=False, rerank=False)
         assert "修复" in r_bug["pred"] and "bug" in r_bug["pred"].lower(), f"Expected xiufubug -> 修复 bug, got {r_bug}"
+
+        r_sb = eng.predict("woxianghestarb", context="", beam_size=5, use_cache=False, rerank=False)
+        assert any("Starbucks" in c and "想喝" in c for c in r_sb["candidates"][:3]), f"Expected woxianghestarb -> 我想喝 Starbucks, got {r_sb}"
+
+        r_py = eng.predict("pyth", context="", beam_size=5, use_cache=False, rerank=False)
+        assert r_py["route"] == "L0_EN_PREFIX" and "Python" in r_py["candidates"][:3], f"Expected pyth -> Python, got {r_py}"
 
         r_apos = eng.predict("xi'an fang'an", context="", beam_size=5, use_cache=False, rerank=True)
         assert r_apos["route"] != "L0_EN_LOCK" and "西安" in r_apos["pred"], f"Expected xi'an fang'an -> 西安方案, got {r_apos}"
@@ -3452,7 +3479,7 @@ def main():
         uf = UserFreqStore(APP_DIR / "user_freq.json")
         ep = EnglishWordPredictor(top_n=20000)
         rime = _locate_rime_engine()
-        eng = EngineV3(onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5)
+        eng = EngineV3(onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5, en_pred=ep)
         srv = ImeBridgeServer(eng, user_dict=ud, user_freq=uf, en_pred=ep)
         srv.start()
         stop_ev = threading.Event()
