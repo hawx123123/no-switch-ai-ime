@@ -226,7 +226,9 @@ class ImeBridgeServer:
         self._pipe_sa, self._pipe_sd = _build_open_pipe_sa(include_sacl=True)
         self._pipe_sa_dacl, self._pipe_sd_dacl = _build_open_pipe_sa(include_sacl=False)
         enc_l = int(getattr(engine, "cfg", {}).get("enc_layers", 4)) if getattr(engine, "is_v9", False) else 0
-        if getattr(engine, "is_v12", False):
+        if getattr(engine, "is_v13_gguf", False):
+            self.model_tag = "v13.0-SingleBrain-UER102M-Bi"
+        elif getattr(engine, "is_v12", False):
             self.model_tag = "v12.0-SingleBrain"
         elif getattr(engine, "v12_decoder", None) is not None and getattr(engine, "uer_reranker", None) is not None:
             self.model_tag = "v12.2-BilingualTriEngine-v12+UER102M+v9"
@@ -304,7 +306,7 @@ class ImeBridgeServer:
         rime_eng = getattr(self.engine, "rime_engine", None)
         if (
             rime_eng is not None
-            and route not in ("L1_JIANPIN_IDIOM_POETRY", "L0_EN_PREFIX", "L0_EN_TYPO", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
+            and route not in ("L1_JIANPIN_IDIOM_POETRY", "L0_EN_PREFIX", "L0_EN_TYPO", "L2_V12_BILINGUAL_DAG", "L2_V13_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and core.isascii()
             and core.islower()
             and len(core) <= 28
@@ -393,7 +395,7 @@ class ImeBridgeServer:
                         if (
                             wr is not None
                             and len(syls_c) in (3, 4)
-                            and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_PARTIAL_JP", "L2_V12_FUZZY_DAG")
+                            and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_PARTIAL_JP", "L2_V12_FUZZY_DAG", "L2_V13_PARTIAL_JP", "L2_V13_FUZZY_DAG")
                         ):
                             all_34segs = _enumerate_pinyin_segmentations(core, max_syls=4) or [syls_c]
                             wf_34 = wr.lookup_multi(all_34segs, limit=6)

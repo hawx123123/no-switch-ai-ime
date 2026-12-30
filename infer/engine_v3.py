@@ -17,31 +17,47 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import onnxruntime as ort
 
-from common.cased_wp import CasedWordPieceTokenizer
 from common.domain_lexicon import DomainLexiconManager
 from common.en_complete import EnglishWordPredictor
 from common.jianpin_index import JianpinIdiomPoetryIndex
 from common.zh_word_ranker import ZhWordFreqRanker
 from common.l0_guard import CODE_KEYWORDS, STRONG_EN_WORDS, check_l0_passthrough
 from common.norm_eval import is_hallucination
-from common.tokenizers import BOS_ID, EOS_ID, DecoderTokenizer, EncoderTokenizer
-from common.v9_tokenizer import V9SpanAwareEncoderTokenizer
 from wordfreq import zipf_frequency
-try:
-    from infer.charlm_pinyin_decoder import V11CharLMPinyinDecoder, segment_pinyin_flexible
-except Exception:
-    V11CharLMPinyinDecoder = None  # type: ignore
-    segment_pinyin_flexible = None  # type: ignore
-try:
-    from infer.v12_unified_decoder import V12UnifiedDecoder
-except Exception:
-    V12UnifiedDecoder = None  # type: ignore
-try:
-    from infer.uer_gpt2_reranker import UerGpt2Reranker
-except Exception:
-    UerGpt2Reranker = None  # type: ignore
+BOS_ID = 1
+EOS_ID = 2
+
+
+def segment_pinyin_flexible(s: str, valid_pinyin: set) -> List[Tuple[str, bool]]:
+    s = (s or "").lower().replace("ü", "v")
+    n = len(s)
+    out: List[Tuple[str, bool]] = []
+    i = 0
+    while i < n:
+        found = None
+        for j in range(min(n, i + 6), i, -1):
+            if s[i:j] in valid_pinyin:
+                found = s[i:j]
+                break
+        if found:
+            out.append((found, True))
+            i += len(found)
+        else:
+            out.append((s[i], False))
+            i += 1
+    return out
+
+
+def _detect_v13_gguf(model_dir: Path) -> Optional[Path]:
+    """Return path to UER-102M-Bi Single-Brain GGUF if `model_dir` is a v13.0 GGUF directory (or direct .gguf file)."""
+    if model_dir.is_file() and model_dir.suffix.lower() == ".gguf":
+        return model_dir
+    for fn in ("uer102m_bi_q8_0.gguf", "uer102m_bi_q5_k_m.gguf", "uer102m_bi.gguf"):
+        p = model_dir / fn
+        if p.exists():
+            return p
+    return None
 
 # Safe zero-false-positive Chinese typing habit normalizer (runs ONLY after L0 guard allows conversion):
 # 1. j/q/x/y + v -> u (e.g. qvan -> quan, xve -> xue, jve -> jue, yvn -> yun): never occurs in English words.
@@ -387,28 +403,56 @@ class EngineV3:
         self._infer_lock = threading.RLock()
         self.en_pred = en_pred if en_pred is not None else EnglishWordPredictor(top_n=20000)
         self.onnx_dir = Path(onnx_dir)
-        self.is_v12 = (
-            V12UnifiedDecoder is not None
-            and (self.onnx_dir / "v12_unified_config.json").exists()
-            and (
-                (self.onnx_dir / "v12_unified_int8.onnx").exists()
-                or (self.onnx_dir / "v12_unified_fp32.onnx").exists()
-            )
-        )
-        self.is_v9 = (not self.is_v12) and (self.onnx_dir / "v9_model_config.json").exists()
+        v13_gguf = _detect_v13_gguf(self.onnx_dir)
+        self.is_v13_gguf = v13_gguf is not None
+        if self.is_v13_gguf and self.onnx_dir.is_file():
+            self.onnx_dir = self.onnx_dir.parent
+        self.uer_bi_decoder = None
         self.v12_decoder = None
-        if self.is_v12:
-            self.cfg = json.loads((self.onnx_dir / "v12_unified_config.json").read_text(encoding="utf-8"))
+        self.charlm_decoder = None
+        self.uer_reranker = None
+        self.enc_sess = None
+        self.dec_sess = None
+        self.rerank_sess = None
+        self.rerank_tok = None
+        self.alpha_a = 1.0
+        self.beta_b = 0.0
+
+        self.is_v12 = False
+        self.is_v9 = False
+        if self.is_v13_gguf:
+            self.cfg = {"arch": "uer102m_bi_gguf", "max_src_len": 256, "max_ctx_toks": 120}
             self.enc_tok = None
             self.dec_tok = None
-        elif self.is_v9:
-            self.cfg = json.loads((self.onnx_dir / "v9_model_config.json").read_text(encoding="utf-8"))
-            self.enc_tok = V9SpanAwareEncoderTokenizer.load(self.onnx_dir / "v9_enc_vocab.json")
-            self.dec_tok = DecoderTokenizer.load(self.onnx_dir)
         else:
-            self.cfg = json.loads((self.onnx_dir / "model_config.json").read_text(encoding="utf-8"))
-            self.enc_tok = EncoderTokenizer.load(self.onnx_dir / "encoder_vocab.json")
-            self.dec_tok = DecoderTokenizer.load(self.onnx_dir)
+            try:
+                from infer.v12_unified_decoder import V12UnifiedDecoder
+            except Exception:
+                V12UnifiedDecoder = None  # type: ignore
+            self.is_v12 = (
+                V12UnifiedDecoder is not None
+                and (self.onnx_dir / "v12_unified_config.json").exists()
+                and (
+                    (self.onnx_dir / "v12_unified_int8.onnx").exists()
+                    or (self.onnx_dir / "v12_unified_fp32.onnx").exists()
+                )
+            )
+            self.is_v9 = (not self.is_v12) and (self.onnx_dir / "v9_model_config.json").exists()
+            if self.is_v12:
+                self.cfg = json.loads((self.onnx_dir / "v12_unified_config.json").read_text(encoding="utf-8"))
+                self.enc_tok = None
+                self.dec_tok = None
+            elif self.is_v9:
+                from common.tokenizers import DecoderTokenizer
+                from common.v9_tokenizer import V9SpanAwareEncoderTokenizer
+                self.cfg = json.loads((self.onnx_dir / "v9_model_config.json").read_text(encoding="utf-8"))
+                self.enc_tok = V9SpanAwareEncoderTokenizer.load(self.onnx_dir / "v9_enc_vocab.json")
+                self.dec_tok = DecoderTokenizer.load(self.onnx_dir)
+            else:
+                from common.tokenizers import DecoderTokenizer, EncoderTokenizer
+                self.cfg = json.loads((self.onnx_dir / "model_config.json").read_text(encoding="utf-8"))
+                self.enc_tok = EncoderTokenizer.load(self.onnx_dir / "encoder_vocab.json")
+                self.dec_tok = DecoderTokenizer.load(self.onnx_dir)
         self.beam_size = beam_size
         self.cache_size = cache_size
         self.rime_engine = rime_engine
@@ -459,6 +503,76 @@ class EngineV3:
         self.max_src_len = int(self.cfg.get("max_src_len", 256))
         self.max_ctx_toks = int(self.cfg.get("max_ctx_toks", 40))
         self._cache: OrderedDict[Tuple[str, str, int], Dict[str, object]] = OrderedDict()
+
+        if self.is_v13_gguf:
+            # Phase 2 Single-Brain v13.0 Mode: ONE 105.2M UER-102M-Bi GGUF on native C++ llama.cpp (ZERO onnxruntime!)
+            from infer.uer_bi_gguf_decoder import DEFAULT_BIN_DIR, UERBiGGUFDecoder
+
+            assert v13_gguf is not None
+            vocab_path = None
+            for cand_v in (
+                self.onnx_dir / "vocab.txt",
+                self.onnx_dir.parent / "ckpt_v14_uer_bi_full" / "vocab.txt",
+                self.onnx_dir.parent / "ckpt_v14_uer_bi_pilot" / "vocab.txt",
+                Path(__file__).resolve().parents[1] / "ckpt_v14_uer_bi_full" / "vocab.txt",
+                Path(__file__).resolve().parents[1] / "ckpt_v14_uer_bi_pilot" / "vocab.txt",
+            ):
+                if cand_v.exists():
+                    vocab_path = cand_v
+                    break
+            if vocab_path is None:
+                raise FileNotFoundError(f"vocab.txt not found for UER-102M-Bi GGUF in {self.onnx_dir}")
+
+            py_table = None
+            for cand_pt in (
+                self.onnx_dir / "py_table.json",
+                self.onnx_dir / "v12_unified_vocab_12288.json",
+                self.onnx_dir.parent / "onnx_v12_unified" / "v12_unified_vocab_12288.json",
+                Path(__file__).resolve().parents[1] / "onnx_v12_unified" / "v12_unified_vocab_12288.json",
+            ):
+                if cand_pt.exists():
+                    py_table = cand_pt
+                    break
+
+            bin_dir = DEFAULT_BIN_DIR
+            for cand_b in (
+                self.onnx_dir / "llama_bin",
+                self.onnx_dir.parent / "llama_bin",
+                self.onnx_dir.parent / "raw_cache" / "llama_cpp_win_avx2",
+                Path(__file__).resolve().parents[1] / "raw_cache" / "llama_cpp_win_avx2",
+                DEFAULT_BIN_DIR,
+            ):
+                if (cand_b / "llama.dll").exists():
+                    bin_dir = cand_b
+                    break
+
+            self.uer_bi_decoder = UERBiGGUFDecoder(
+                gguf_path=v13_gguf,
+                vocab_path=vocab_path,
+                py_table_json=py_table,
+                bin_dir=bin_dir,
+                n_threads=num_threads,
+                lexicon=self.domain_lexicon,
+            )
+            self.v12_decoder = self.uer_bi_decoder
+            self.charlm_decoder = self.uer_bi_decoder
+            self.warmup()
+            return
+
+        # Non-GGUF ONNX modes: lazy-import onnxruntime & legacy ONNX decoders only here!
+        import onnxruntime as ort
+        try:
+            from infer.charlm_pinyin_decoder import V11CharLMPinyinDecoder
+        except Exception:
+            V11CharLMPinyinDecoder = None  # type: ignore
+        try:
+            from infer.v12_unified_decoder import V12UnifiedDecoder
+        except Exception:
+            V12UnifiedDecoder = None  # type: ignore
+        try:
+            from infer.uer_gpt2_reranker import UerGpt2Reranker
+        except Exception:
+            UerGpt2Reranker = None  # type: ignore
 
         if self.is_v12:
             # Single-Brain v12.0 Unified Mode: ONE single 87 MB ONNX session (ZERO v9.0, ZERO v11!)
@@ -574,6 +688,7 @@ class EngineV3:
         rb_onnx = self.onnx_dir / "model_b_reranker.onnx"
         rb_vocab = self.onnx_dir / "reranker_vocab.txt"
         if rb_onnx.exists() and rb_vocab.exists():
+            from common.cased_wp import CasedWordPieceTokenizer
             self.rerank_sess = ort.InferenceSession(str(rb_onnx), sess_options=so, providers=["CPUExecutionProvider"])
             self.rerank_tok = CasedWordPieceTokenizer(rb_vocab)
             fcfg = self.onnx_dir / "fusion_config.json"
@@ -583,12 +698,20 @@ class EngineV3:
                 self.beta_b = float(fc.get("beta_model_b", 0.3))
         self.warmup()
 
+    def close(self) -> None:
+        if getattr(self, "uer_bi_decoder", None) is not None:
+            try:
+                self.uer_bi_decoder.close()
+            except Exception:
+                pass
+            self.uer_bi_decoder = None
+
     def warmup(self) -> None:
         # Warm ALL loaded engines so there is ZERO cold-start spike on the user's first pure-ZH OR mixed sentence!
         self.predict("nihao", context="", beam_size=1, use_cache=False, rerank=False)
         if self.v12_decoder is not None:
             self.predict("woyongpyth", context="", beam_size=1, use_cache=False, rerank=False)
-        if not self.is_v12 and self.enc_sess is not None:
+        if (not self.is_v12) and (not self.is_v13_gguf) and self.enc_sess is not None:
             self.predict("zuo  ti  an", context="", beam_size=1, use_cache=False, rerank=False)
         if self.uer_reranker is not None:
             try:
@@ -959,6 +1082,20 @@ class EngineV3:
                         self._put_cache(cache_key, res)
                     return res
         norm_in = normalize_neural_input(raw_input)
+        if self.is_v13_gguf and self.uer_bi_decoder is not None:
+            v13_out = self._predict_v13_single_brain(
+                raw_input=raw_input,
+                norm_in=norm_in,
+                context=context,
+                bs=bs,
+                jp_secondary=jp_secondary,
+                cancel_fn=cancel_fn,
+                t0=t0,
+            )
+            if use_cache and not v13_out.get("cancelled"):
+                self._put_cache(cache_key, v13_out)
+            return v13_out
+
         if self.is_v12 and self.v12_decoder is not None:
             if cancel_fn is not None and cancel_fn():
                 return {
@@ -1759,6 +1896,221 @@ class EngineV3:
             "scored_cands": [],
             "route": main_rt,
             "reason": "v12_multi_clause",
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "cache_hit": False,
+        }
+
+    def _decode_v13_clause(
+        self,
+        clause: str,
+        context: str,
+        bs: int,
+        use_incremental: bool,
+        cancel_fn,
+    ) -> Tuple[List[Tuple[str, float]], str, bool]:
+        """Single-Brain UER-102M-Bi native C++ WFST clause decoder (ZERO ONNX, ZERO Stage-2 flicker!)."""
+        dec = self.uer_bi_decoder
+        assert dec is not None
+        cl = clause.strip()
+        if not cl:
+            return ([], "V13_EMPTY", False)
+
+        # Pure 1-syllable lowercase pinyin (`wo`, `ni`, `zu`, `e`): fast contextual top-K single Hanzi (~10ms)
+        if cl.islower() and cl.isalpha() and cl in dec.valid_pinyin:
+            res1, _ = dec.decode_dual_lane_beam(
+                cl,
+                context=context,
+                beam_size=max(8, bs),
+                allow_en_lane=False,
+                allow_fuzzy=False,
+                use_incremental=use_incremental,
+                use_lexicon=True,
+                en_pred=None,
+                cancel_fn=cancel_fn,
+            )
+            if cancel_fn is not None and cancel_fn():
+                return ([], "CANCELLED", True)
+            return (res1, "L2_V13_SINGLE_BRAIN", False)
+
+        tot_l, edges = dec._build_dual_lane_edges(
+            cl, allow_en_lane=True, allow_fuzzy=False, use_lexicon=True, en_pred=self.en_pred
+        )
+        if tot_l <= 0 or not edges or not edges[0]:
+            return ([(cl, 0.0)], "V13_VERBATIM", False)
+
+        non_full_pos = [
+            (pos, nxt_p, syl)
+            for pos, row in enumerate(edges)
+            for nxt_p, syl, is_f, _, fids in row
+            if (not is_f) and (fids is None) and not any(e[2] or e[4] is not None for e in row)
+        ]
+
+        clm_beam = max(7, min(bs + 2, 8))
+        if not non_full_pos:
+            cands, _ = dec.decode_dual_lane_beam(
+                cl,
+                context=context,
+                beam_size=clm_beam,
+                allow_en_lane=True,
+                allow_fuzzy=False,
+                use_incremental=use_incremental,
+                use_lexicon=True,
+                en_pred=self.en_pred,
+                cancel_fn=cancel_fn,
+            )
+            if cancel_fn is not None and cancel_fn():
+                return ([], "CANCELLED", True)
+            if not cands:
+                return ([(cl, 0.0)], "V13_VERBATIM", False)
+            top_has_ascii = bool(_RE_HAS_ASCII_ALNUM.search(cands[0][0]))
+            rt = "L2_V13_BILINGUAL_DAG" if top_has_ascii else "L2_V13_SINGLE_BRAIN"
+            return (cands, rt, False)
+
+        # Subcase A: 1-edit localized pure-ZH typo (`jintain`, `zhogguo`, `womingtianqushaghai`)
+        if cl.islower() and len(cl) >= 6 and dec.can_fuzzy_repair(cl):
+            cands, _ = dec.decode_dual_lane_beam(
+                cl,
+                context=context,
+                beam_size=clm_beam,
+                allow_en_lane=False,
+                allow_fuzzy=True,
+                use_incremental=False,
+                use_lexicon=True,
+                en_pred=None,
+                cancel_fn=cancel_fn,
+            )
+            if cancel_fn is not None and cancel_fn():
+                return ([], "CANCELLED", True)
+            if cands:
+                return (cands, "L2_V13_FUZZY_DAG", False)
+
+        # Subcase B: Partial jianpin, live trailing prefix, or general mixed clause
+        cands, _ = dec.decode_dual_lane_beam(
+            cl,
+            context=context,
+            beam_size=clm_beam,
+            allow_en_lane=True,
+            allow_fuzzy=False,
+            use_incremental=use_incremental,
+            use_lexicon=True,
+            en_pred=self.en_pred,
+            cancel_fn=cancel_fn,
+        )
+        if cancel_fn is not None and cancel_fn():
+            return ([], "CANCELLED", True)
+        if cands:
+            rt = "L2_V13_BILINGUAL_DAG" if _RE_HAS_ASCII_ALNUM.search(cands[0][0]) else "L2_V13_PARTIAL_JP"
+            return (cands, rt, False)
+        return ([(cl, 0.0)], "V13_VERBATIM", False)
+
+    def _predict_v13_single_brain(
+        self,
+        raw_input: str,
+        norm_in: str,
+        context: str,
+        bs: int,
+        jp_secondary: List[str],
+        cancel_fn,
+        t0: float,
+    ) -> Dict[str, object]:
+        """Unified Single-Brain v13.0 predictor (single clause + multi-clause punctuation + backtick + double-space)."""
+        has_backtick = ("`" in raw_input and "```" not in raw_input)
+        allow_dbl_sp = False
+        collapse_broken_py = False
+        if "  " in raw_input:
+            _dbl_cnt = len(re.findall(r"\s{2,}", raw_input.strip()))
+            _sp_parts = [p for p in re.split(r"\s+", raw_input.strip()) if p]
+            if _dbl_cnt <= 2 and any(len(p) >= 5 for p in _sp_parts):
+                allow_dbl_sp = True
+            elif (
+                _dbl_cnt >= 3
+                and len(_sp_parts) >= 3
+                and all(p.islower() and p.isalpha() and len(p) <= 6 for p in _sp_parts)
+                and not any(p in STRONG_EN_WORDS for p in _sp_parts)
+                and _is_full_pinyin_parts(["".join(_sp_parts)], self.uer_bi_decoder.valid_pinyin)
+            ):
+                collapse_broken_py = True
+        route_in = "".join(re.split(r"\s+", raw_input.strip())) if collapse_broken_py else (raw_input.strip() if (allow_dbl_sp or has_backtick) else norm_in)
+        tokens = _RE_V12_CLAUSE_SPLIT.split(route_in)
+
+        if len(tokens) == 1:
+            scored_cands, rt, was_cancelled = self._decode_v13_clause(
+                route_in, context=context, bs=bs, use_incremental=True, cancel_fn=cancel_fn
+            )
+            if was_cancelled:
+                return {
+                    "pred": raw_input,
+                    "candidates": [raw_input],
+                    "route": "CANCELLED",
+                    "reason": "preempted_by_newer_keystroke",
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "cache_hit": False,
+                    "cancelled": True,
+                }
+            cands_out = [t for t, _ in scored_cands if t] or [raw_input]
+            for js in jp_secondary:
+                if js and js not in cands_out:
+                    cands_out.append(js)
+            if raw_input not in cands_out:
+                cands_out.append(raw_input)
+            return {
+                "pred": cands_out[0],
+                "candidates": cands_out[: max(6, bs)],
+                "scored_cands": list(scored_cands[:6]),
+                "route": rt,
+                "reason": rt.lower(),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "cache_hit": False,
+            }
+
+        _PUNC_ZH = {",": "，", ".": "。", "?": "？", "!": "！", ";": "；"}
+        cur_ctx = context or ""
+        out_parts: List[str] = []
+        routes: List[str] = []
+        last_had_cjk = False
+        for idx, tok in enumerate(tokens):
+            if not tok:
+                continue
+            if idx % 2 == 1:
+                p_out = _PUNC_ZH[tok] if (last_had_cjk and len(tok) == 1 and tok in _PUNC_ZH) else tok
+                out_parts.append(p_out)
+                cur_ctx = (cur_ctx + p_out)[-180:]
+            else:
+                st = tok.strip()
+                if not st:
+                    continue
+                scored_cands, rt, was_cancelled = self._decode_v13_clause(
+                    st, context=cur_ctx, bs=min(bs, 5), use_incremental=False, cancel_fn=cancel_fn
+                )
+                if was_cancelled:
+                    return {
+                        "pred": raw_input,
+                        "candidates": [raw_input],
+                        "route": "CANCELLED",
+                        "reason": "preempted_by_newer_keystroke",
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "cache_hit": False,
+                        "cancelled": True,
+                    }
+                dec_txt = scored_cands[0][0] if scored_cands else st
+                if out_parts and not last_had_cjk and out_parts[-1][-1] in ",;.!?":
+                    out_parts.append(" ")
+                out_parts.append(dec_txt)
+                routes.append(rt)
+                last_had_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in dec_txt)
+                cur_ctx = (cur_ctx + dec_txt)[-180:]
+
+        joined = "".join(out_parts) if out_parts else raw_input
+        cands_out = [joined]
+        if raw_input not in cands_out:
+            cands_out.append(raw_input)
+        main_rt = "L2_V13_BILINGUAL_DAG" if any(r == "L2_V13_BILINGUAL_DAG" for r in routes) else (routes[0] if routes else "L2_V13_SINGLE_BRAIN")
+        return {
+            "pred": joined,
+            "candidates": cands_out,
+            "scored_cands": [],
+            "route": main_rt,
+            "reason": "v13_multi_clause",
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "cache_hit": False,
         }

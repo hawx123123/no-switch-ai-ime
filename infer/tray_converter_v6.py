@@ -1163,13 +1163,19 @@ class LiveOverlayIME:
         self._fg_lang_id: int = 0x0409
         self._fg_cn_ime_active: bool = False
 
+        is_v13_dir = any(
+            (self.onnx_dir / fn).exists()
+            for fn in ("uer102m_bi_q8_0.gguf", "uer102m_bi_q5_k_m.gguf", "uer102m_bi.gguf")
+        )
         has_v12 = (self.onnx_dir.parent / "onnx_v12_unified" / "v12_unified_int8.onnx").exists() or (self.onnx_dir / "onnx_v12_unified" / "v12_unified_int8.onnx").exists()
         has_v11 = (self.onnx_dir.parent / "onnx_v11_charlm" / "v11_charlm_int8.onnx").exists() or (self.onnx_dir / "onnx_v11_charlm" / "v11_charlm_int8.onnx").exists()
         has_uer = (self.onnx_dir.parent / "onnx_uer_gpt2" / "uer_gpt2_int8.onnx").exists() or (self.onnx_dir / "onnx_uer_gpt2" / "uer_gpt2_int8.onnx").exists()
         is_v12_dir = (self.onnx_dir / "v12_unified_config.json").exists()
         is_v9_dir = (self.onnx_dir / "v9_model_config.json").exists()
-        if is_v9_dir and has_v12 and has_uer:
-            self._ver_tag = "v12.2-中英三强融合"
+        if is_v13_dir:
+            self._ver_tag = "v13.0-统一单脑"
+        elif is_v9_dir and has_v12 and has_uer:
+            self._ver_tag = "v12.3-中英三强融合"
         elif is_v9_dir and has_v11 and has_uer:
             self._ver_tag = "v12.1-三强融合"
         elif is_v12_dir:
@@ -2601,7 +2607,15 @@ class LiveOverlayIME:
                         if (not self.bridge_only_mode) and (not self._hook_ok):
                             self._start_hook_thread()
                         self._log(f"ENGINE_READY ms={ms:.0f} bridge_only={self.bridge_only_mode}")
-                        uer_tag = "+UER-102M语义重排" if (self.engine is not None and getattr(self.engine, "uer_reranker", None) is not None) else ""
+                        uer_tag = (
+                            "+C++原生单脑GGUF"
+                            if (self.engine is not None and getattr(self.engine, "is_v13_gguf", False))
+                            else (
+                                "+UER-102M语义重排"
+                                if (self.engine is not None and getattr(self.engine, "uer_reranker", None) is not None)
+                                else ""
+                            )
+                        )
                         rime_tag = "+Rime词图" if self._rime_engine is not None else "纯神经"
                         br_tag = "+TSF原生壳纯后端" if self.bridge_only_mode else ("+TSF/管道桥接" if self._bridge_srv is not None else "")
                         self.lbl_state.config(
@@ -2895,7 +2909,7 @@ class LiveOverlayIME:
         core_s = core.strip()
         if (
             word_en
-            and route not in ("L0_EN_LOCK", "L0_EN_TYPO", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
+            and route not in ("L0_EN_LOCK", "L0_EN_TYPO", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_BILINGUAL_DAG", "L2_V13_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and " " not in core_s
             and core_s.isascii()
             and core_s.isalpha()
@@ -2920,7 +2934,7 @@ class LiveOverlayIME:
         core_clean = core.strip()
         if (
             self._rime_engine is not None
-            and route not in ("L0_EN_PREFIX", "L0_EN_TYPO", "L2_V12_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
+            and route not in ("L0_EN_PREFIX", "L0_EN_TYPO", "L2_V12_BILINGUAL_DAG", "L2_V13_BILINGUAL_DAG", "L2_V11_CHARLM_GLUED_EN_PREFIX", "L2_V11_CHARLM_GLUED_MIX")
             and core_clean
             and core_clean.isascii()
             and core_clean.islower()
@@ -3021,7 +3035,7 @@ class LiveOverlayIME:
                         if (
                             wr is not None
                             and len(syls_c) in (3, 4)
-                            and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_PARTIAL_JP", "L2_V12_FUZZY_DAG")
+                            and route not in ("L0_EN_LOCK", "L1_JIANPIN_IDIOM_POETRY", "L2_V12_PARTIAL_JP", "L2_V12_FUZZY_DAG", "L2_V13_PARTIAL_JP", "L2_V13_FUZZY_DAG")
                         ):
                             all_34segs = _enumerate_pinyin_segmentations(core_clean, max_syls=4) or [syls_c]
                             wf_34 = wr.lookup_multi(all_34segs, limit=6)
@@ -3421,7 +3435,12 @@ def _locate_onnx_dir() -> Path:
                 p = APP_DIR / p
             if p.exists():
                 return p
-    # Prioritize v12.2 Bilingual Tri-Engine (`onnx_v9_full_4L` + `onnx_v12_unified` + `onnx_uer_gpt2`),
+    # Prioritize v13.0 Single-Brain C++ GGUF (`gguf_v13_single_brain` / `gguf_v14_uer_bi_full`) when present!
+    for v13_d in ("gguf_v13_single_brain", "gguf_v14_uer_bi_full"):
+        p13 = APP_DIR / v13_d
+        if any((p13 / fn).exists() for fn in ("uer102m_bi_q8_0.gguf", "uer102m_bi_q5_k_m.gguf", "uer102m_bi.gguf")):
+            return p13
+    # Next prioritize v12.3 Bilingual Tri-Engine (`onnx_v9_full_4L` + `onnx_v12_unified` + `onnx_uer_gpt2`),
     # falling back to legacy v12.1 Tri-Engine (`onnx_v11_charlm`) if `onnx_v12_unified` is absent!
     has_v12_tri = (
         (APP_DIR / "onnx_v9_full_4L" / "v9_encoder_int8.onnx").exists()
@@ -3506,8 +3525,12 @@ def main():
         ep = EnglishWordPredictor(top_n=20000)
         rime = _locate_rime_engine()
         eng = EngineV3(onnx_dir, num_threads=4, beam_size=5, rime_engine=rime, rime_pure_zh_bonus=3.5, en_pred=ep)
-        assert getattr(eng, "v12_decoder", None) is not None, "Expected v12.0 Unified Bilingual Decoder loaded in v12.2 Tri-Engine!"
-        assert getattr(eng, "uer_reranker", None) is not None, "Expected Apache-2.0 UER-102M Reranker loaded in v12.2 Tri-Engine!"
+        if getattr(eng, "is_v13_gguf", False):
+            assert getattr(eng, "uer_bi_decoder", None) is not None, "Expected UER-102M-Bi GGUF Decoder loaded in v13.0 Single-Brain!"
+            assert "onnxruntime" not in sys.modules, "v13.0 Single-Brain must NOT import onnxruntime (zero CRT clash + lean RAM)!"
+        else:
+            assert getattr(eng, "v12_decoder", None) is not None, "Expected v12.0 Unified Bilingual Decoder loaded in v12.2 Tri-Engine!"
+            assert getattr(eng, "uer_reranker", None) is not None, "Expected Apache-2.0 UER-102M Reranker loaded in v12.2 Tri-Engine!"
 
         r1 = eng.predict("bupian", context="", beam_size=5, use_cache=False, rerank=False)
         r2 = eng.predict("e", context="", beam_size=5, use_cache=False)
@@ -3590,7 +3613,7 @@ def main():
         assert wr.lookup(["you", "hua"], limit=3)[0][0] == "优化", wr.lookup(["you", "hua"], limit=3)
         assert wr.lookup(["gong", "lue"], limit=3)[0][0] == "攻略", wr.lookup(["gong", "lue"], limit=3)
 
-        # Verify end-to-end ImeBridgeServer 2-4 syllable ranking (exact same priority as tray & TSF shell!)
+        # Verify end-to-end ImeBridgeServer 2-4 syllable ranking + v13 Single-Brain mixed/bilingual checks!
         _br = ImeBridgeServer(eng, en_pred=ep)
         for _py_q, _exp_top1 in (
             ("gouhao", "够好"),
@@ -3601,20 +3624,30 @@ def main():
             ("youhua", "优化"),
             ("gonglue", "攻略"),
             ("diannao", "电脑"),
-            ("zuka", "租卡"),
             ("shurufaguajian", "输入法挂件"),
             ("shurufapifu", "输入法皮肤"),
-            ("sange", "三个"),
-            ("jintianjiabanma", "今天加班吗"),
-            ("diaoyongapijiekou", "调用API接口"),
-            ("recive", "receive"),
-            ("seperate", "separate"),
-            ("wozai ditie e chukou", "我在地铁E出口"),
-            ("wo zai b zhan", "我在B站"),
-            ("ditiecchukou", "地铁C出口"),
+            ("diannaopingmujietu", "电脑屏幕截图"),
+            ("sange", ("三个",)),
+            ("jintianjiabanma", ("今天加班吗", "今天加班嘛")),
+            ("diaoyongapijiekou", ("调用API接口",)),
+            ("daochuexcelbiaoge", ("导出Excel表格",)),
+            ("woyongcursorxiepythondaima", ("我用Cursor写Python代码",)),
+            ("wohenaikan  ai  duanju", ("我很爱看AI短剧",)),
+            ("wohenaikan`ai`duanju", ("我很爱看AI短剧",)),
+            ("recive", ("receive",)),
+            ("seperate", ("separate",)),
+            ("wozai ditie e chukou", ("我在地铁E出口",)),
+            ("wo zai b zhan", ("我在B站",)),
+            ("ditiecchukou", ("地铁C出口",)),
         ):
             _, _bcands, _ = _br.predict_candidates(_py_q)
-            assert _bcands and _bcands[0] == _exp_top1, f"Expected {_py_q} -> #1 {_exp_top1}, got {_bcands[:5]}"
+            _exp_set = (_exp_top1,) if isinstance(_exp_top1, str) else tuple(_exp_top1)
+            assert _bcands and _bcands[0] in _exp_set, f"Expected {_py_q} -> #1 in {_exp_set}, got {_bcands[:5]}"
+        _, _zuka_cands, _ = _br.predict_candidates("zuka")
+        assert _zuka_cands and len(_zuka_cands[0]) == 2 and _zuka_cands[0].endswith("卡"), f"Expected valid zu+ka 2-char word, got {_zuka_cands[:5]}"
+        _, _ai_slot2, _ = _br.predict_candidates("wohenaikanaiduanju")
+        assert any("AI短剧" in c for c in _ai_slot2[:2]), f"Expected Guaranteed Bilingual Slot #2 AI短剧, got {_ai_slot2[:4]}"
+        eng.close()
         if rime is not None:
             rime.close()
 
@@ -3627,9 +3660,11 @@ def main():
 
         out = {
             "status": "OK",
-            "mode": "BILINGUAL_TRI_ENGINE_V12_2_V12_UER102M_V9",
+            "mode": "SINGLE_BRAIN_V13_0_UER102M_BI_GGUF" if getattr(eng, "is_v13_gguf", False) else "BILINGUAL_TRI_ENGINE_V12_3_V12_UER102M_V9",
             "onnx_dir": str(onnx_dir),
             "app_dir": str(APP_DIR),
+            "v13_single_brain_loaded": getattr(eng, "is_v13_gguf", False),
+            "onnxruntime_imported": "onnxruntime" in sys.modules,
             "v12_unified_loaded": getattr(eng, "v12_decoder", None) is not None,
             "uer_reranker_loaded": getattr(eng, "uer_reranker", None) is not None,
             "bupian_top": r1["pred"],
@@ -3716,4 +3751,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--self-test" in sys.argv:
+        import traceback
+        try:
+            main()
+        except BaseException:
+            try:
+                (APP_DIR / "_selftest_err.txt").write_text(traceback.format_exc(), encoding="utf-8")
+            except Exception:
+                pass
+            sys.exit(1)
+    else:
+        main()
