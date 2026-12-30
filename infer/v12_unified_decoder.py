@@ -677,7 +677,7 @@ class V12UnifiedDecoder:
                     is_vowel_syl = ch in ("a", "e", "o")
                     up_id = self.tok_to_id.get(ch.upper())
                     if up_id is not None and up_id != self.unk_id:
-                        bias_1 = -1.5 if is_vowel_syl else 2.2
+                        bias_1 = -0.8 if is_vowel_syl else 2.2
                         cand_e[0].append((1, None, True, bias_1, (up_id,)))
                         if (not is_vowel_syl) and ch in self.init_to_ids:
                             cand_e[0].append((1, ch, False, -4.5, None))
@@ -738,7 +738,7 @@ class V12UnifiedDecoder:
                         up_id = self.tok_to_id.get(ch.upper())
                         if up_id is not None and up_id != self.unk_id:
                             if is_vowel_syl:
-                                cand_e[i].append((i + 1, None, True, -1.5, (up_id,)))
+                                cand_e[i].append((i + 1, None, True, -0.8, (up_id,)))
                             elif allow_consonant_single:
                                 cand_e[i].append((i + 1, None, True, 1.5, (up_id,)))
                                 if ch in self.init_to_ids:
