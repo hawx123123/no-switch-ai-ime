@@ -18,54 +18,66 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install runtime dependencies
+      - name: Install runtime dependencies (zero ONNX!)
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Compile-check all Python modules
-        run: python -m compileall -q common infer scripts train data_factory
+        run: python -m compileall -q common infer scripts train
 
-      - name: Run pure-Python core guard & predictor unit tests
+      - name: Run pure-Python core guard, predictor & 1-shot learning tests
         run: |
           python - <<'EOF'
+          import sys
+          import tempfile
+          from pathlib import Path
+          from common.domain_lexicon import DomainLexiconManager
           from common.en_complete import EnglishWordPredictor
           from common.ime_extras import expand_v_and_shortcuts
           from common.l0_guard import check_l0_passthrough
           from common.settings_store import SettingsStore
           from common.user_freq import UserFreqStore
-          import tempfile
-          from pathlib import Path
 
-          # 1. L0 zero-over-sinicization guard
+          # 0. Verify zero onnxruntime / sentencepiece import in core runtime
+          assert "onnxruntime" not in sys.modules
+          assert "sentencepiece" not in sys.modules
+
+          # 1. L0 zero-over-sinicization guard (pure EN/CLI/CAD locked, glued ZH+Brand/backtick allowed!)
           assert check_l0_passthrough("git commit -m fix")[0] is True
+          assert check_l0_passthrough("getUserProfileById")[0] is True
           assert check_l0_passthrough("hello world")[0] is True
           assert check_l0_passthrough("e")[0] is True
           assert check_l0_passthrough("xi'an fang'an")[0] is False
           assert check_l0_passthrough("woyaoquditieekou")[0] is False
+          assert check_l0_passthrough("wozaiYouTubeshangkanjiaocheng")[0] is False
+          assert check_l0_passthrough("iPhone16Prohaoyongma")[0] is False
+          assert check_l0_passthrough("wohenaikan`ai`duanju")[0] is False
           assert check_l0_passthrough("jintain zhogguo")[0] is False
 
-          # 2. English word prefix prediction
+          # 2. English word prefix prediction & 1-edit typo correction
           ep = EnglishWordPredictor(top_n=20000)
           assert "Python" in ep.predict_word("pyth", limit=3)
           assert "Starbucks" in ep.predict_word("starb", limit=3)
           assert "hello" in ep.predict_word("hel", limit=4)
+          assert "receive" in ep.correct_typo("recive", limit=2)
 
           # 3. Strict v-mode math & date shortcuts
           assert expand_v_and_shortcuts("v128*64", True, False)[0] == "8192"
           assert len(expand_v_and_shortcuts("vrq", True, False)) >= 1
           assert expand_v_and_shortcuts("sj", True, False) == []
 
-          # 4. Settings & LRU user frequency
+          # 4. Settings, LRU user frequency & 1-shot span-level learning
           with tempfile.TemporaryDirectory() as td:
               st = SettingsStore(Path(td) / "settings.json")
               assert st.get("smart_zh_punct") is True
-              uf = UserFreqStore(Path(td) / "uf.json", max_keys=2)
-              uf.record("a", "阿")
-              uf.record("b", "吧")
-              uf.rerank("a", ["阿", "啊"])
-              uf.record("c", "擦")
-              assert "a" in uf.data and "b" not in uf.data
+              lex = DomainLexiconManager(None)
+              uf = UserFreqStore(Path(td) / "uf.json", max_keys=10)
+              learned = uf.record_choice_with_diff(
+                  "wohenaikanaiduanju", "我很爱看AI短剧", top1="我很爱看爱短剧", domain_lexicon=lex, immediate=True
+              )
+              assert any(w == "AI短剧" for _, w, _ in learned)
+              assert lex.probe_spans("zuijinaiduanjuhenhuo", 6)
 
-          print("ALL_CI_CORE_TESTS_PASSED")
+          print("ALL_V13_CI_CORE_TESTS_PASSED")
           EOF

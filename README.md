@@ -1,120 +1,120 @@
-# 流韵输入法 · FluxIME (`v0.12.2` / `no-switch-ai-ime`)
+# 流韵输入法 · FluxIME (`v0.13.1` Single-Brain / `no-switch-ai-ime`)
 
-> **Zero `Shift` toggling. Zero GPU VRAM (`0 MB`). Pure-CPU Native Chinese-English Mixed Input Engine & Bilingual Models (`ONNX` + standard `GGUF Q8_0`).**
->
-> **流韵输入法（FluxIME）** 是一套专为 **「免 `Shift` 切换 · 纯 CPU（`0 MB` 显存）· 原生中英混输」** 设计的开源推理引擎与紧凑双语模型权重。
+> **Zero `Shift` toggling. Zero GPU VRAM (`0 MB`). Zero ONNX Runtime.**  
+> **ONE `108 MB` unified bilingual `UER-102M-Bi Q8_0` GGUF running directly on native C++ `llama.cpp` (AVX2 + VNNI) for pure-CPU Windows Chinese-English mixed input.**
+
+**流韵输入法（FluxIME）** 是一套专为 **「免 `Shift` 切换 · 纯 CPU（`0 MB` 显存）· 原生中英混输」** 设计的开源输入法推理引擎与统一单脑双语模型。
+
+从 `v0.13.0` / `v0.13.1` 起，我们**彻底退役了早期 335 MB 三模型 ONNX 拼接架构（`v9` + `v11/v12` + `UER ONNX`）与所有历史补丁**，全面进化为 **单个 `108.1 MB` 原生 C++ GGUF 统一单脑**：体积直降 **67.7%**、内存直降近半（`546 MB → 287–331 MB`）、彻底消除二阶段候选跳变闪烁，同时在全量盲测上全面反超旧版三引擎。
 
 ---
 
-## 为什么做 FluxIME？（免切换与中英混输的独立定位）
+## 核心特性（为什么做免切换单脑？）
 
-开源社区已经有不少优秀的**纯中文**语言模型和纯中文输入法引擎——如果你只需要「按 `Shift` 切中文、再按 `Shift` 切英文」的纯中文整句输入，直接选用更大的开源纯中文模型完全没问题。
-
-**FluxIME 刻意不卷纯中文参数规模，而是专注解决市场上至今缺乏成熟开源方案的痛点：在完全不按 `Shift` 的前提下，让中文、英文、单字母混输、英文单词前缀预测、代码命令行与 CAD/游戏快捷键在纯 CPU 上无缝共存。**
-
-| 痛点场景 | 传统拼音输入法 / 纯中文模型 | **FluxIME 双语引擎（免切换原生处理）** |
+| 高频痛点场景 | 传统拼音输入法 / 纯中文模型 | **FluxIME v0.13.1 统一单脑（全程不按 `Shift`）** |
 | :--- | :--- | :--- |
-| **中英粘连单字母** | `woyaoquditieekou` → `我要去地铁恶口`<br>`wozaibzhanxuedongxi` → `我在本站学东西` | **`我要去地铁E口`**（A/B/C/D/E 口全覆盖）<br>**`我在B站学东西`**、**`我在A座`**、**`这是C盘`**、**`我去拍个X光`** |
-| **中英高频碰撞词** | `wo hen ai yong ai xie daima` → `我很爱用爱写代码` | **`我很爱用AI写代码`**、**`我用AI写了一个PPT`**（同一神经束联合打分） |
-| **粘连专业/品牌混输** | `qingshuruvipmima` → `情书如...`<br>`xiufubug` → `修复不过` | **`请输入VIP密码`**、**`写个Python代码`**、**`修复bug`** |
-| **中英/独立英文单词预测** | 切英文才能补全，或在中文态把前缀切碎 | **`woxianghestarb` → `我想喝Starbucks`**、**`woyongpyth` → `我用Python`**<br>独立 `< 1 ms` 补全：`pyth` → `Python`、`starb` → `Starbucks`、`hel` → `hello/help` |
-| **代码 / CLI / CAD 保护** | 打 `git commit -m fix`、`// TODO:` 或 CAD 单键 `e/l/m/c` 被误转汉字 | **`L0` 零误转护栏 + `SpanShield`**：命令行/路径/URL/CAD 单键 100% 原样放行，注释内中文仍正常转换（`// TODO: 修复这个bug`） |
-| **纯中文长句精修** | 与混输逻辑强耦合，换模型即破坏混输 | **可插拔 Stage-2 纯中文重排槽位**：严格隔离含 ASCII 的混输候选，**你可以自由替换成任何更强的开源纯中文 LM**（详见 [架构与融合指南](./docs/ARCHITECTURE_AND_FUSION_GUIDE.md)） |
+| **粘连单字母混输** | `woyaoquditieekou` → `我要去地铁恶口`<br>`wozaibzhanxuedongxi` → `我在本站学东西` | **`我要去地铁E口`**（A–Z 全字母地铁口 Top-2 `100%`）<br>**`我在B站学东西`**、**`去T2航站楼接机`**、**`这是C盘`** |
+| **中英品牌/技术粘连** | `daochuexcelbiaoge` → 乱码<br>`iPhone16Prohaoyongma` → 锁死或切碎 | **`导出Excel表格`**、**`我用Cursor写Python代码`**<br>**`iPhone 16 Pro好用吗`**、**`我的MacBook Pro充电速度变慢了`** |
+| **英文前缀预测 & 1-Edit 纠错** | 切英文才能补全，拼错词变成怪汉字（`recive→热词V阿`） | **`woxianghestarb` → `我想喝Starbucks`**、**`woyongpyth` → `我用Python`**<br>独立 `<1ms` 补全 `pyth→Python`、纠错 **`recive→receive`** |
+| **天然撞音区精准控权** | `wohenaikanaiduanju` 永远卡在「爱短剧」 | **双空格** `wohenaikan  ai  duanju` → **`我很爱看AI短剧`**<br>**免 Shift 反引号** ``wohenaikan`ai`duanju`` → **`我很爱看AI短剧`**<br>直敲自动**保底第 2 位** + **1-Shot 片段自学习**（选一次永久首位） |
+| **标点 / 缩写 / 数字单位** | `aws→阿瓦山`、`(yi jing)→(yi敬)`、`20km→20 km` | **`AWS`/`HDD`/`DDL`/`WFH`/`K8s`/`gRPC`** 防乱凑<br>**`P95` / `7B` / `20km` / `55min` / `v2.3.1`** 零多余空格 |
+| **代码 / CLI / CAD / 游戏防误弹** | 写命令、CAD 单键 `e/l/tr` 或打游戏被误弹拦截 | **`L0` 护栏 + `SpanShield` + 分场景引擎**：CLI/路径/URL/CAD 单键 100% 直通；VS Code/Cursor 写代码零拦截，敲长中文自动浮现按 `Tab` 上屏 |
 
 ---
 
-## 系统架构（可插拔双语三引擎）
+## 系统架构（v0.13.1 统一单脑 · 零 ONNX）
 
 ```mermaid
 flowchart LR
-    IN["原始按键流"] --> L0["L0 零误转护栏 (<0.1ms)<br/>纯英文 / CLI / URL / CAD 单键直通"]
-    L0 -->|独立英文前缀| ENP["L0_EN_PREFIX (<0.5ms)<br/>pyth→Python / starb→Starbucks"]
-    L0 -->|含代码/注释外壳| SS["SpanShield 外壳剥离<br/>保留 // TODO: / Markdown / 引号"]
-    SS --> V12["v12.0 双语统一双通道 DAG (87.2MB)<br/>12,288 词表 · 汉字+英文BPE+单字母A-Z+后缀预测"]
-    V12 -->|含任何英文字母/数字| OUT["中英混输直出 (跳过纯中文重排)"]
-    V12 -->|纯中文 3+ 字候选| S2["可插拔 Stage-2 纯中文重排槽位<br/>默认 Apache-2.0 UER-102M (可换任意开源纯中文LM)"]
-    V12 -->|双空格噪声 / 复杂CLI兜底| V9["v9.0-Qwen4L Seq2Seq (117.2MB)"]
-    S2 --> WF["2-4字高频词频层 (CC-BY-4.0 万象+THUOCL)<br/>消除神经生造词霸屏"]
-    OUT --> WF
-    V9 --> WF
+    IN["原始按键流"] --> L0["L0 零误转护栏 (<0.1ms)<br/>纯英文 / CLI / URL / 路径 / CAD 单键直通"]
+    L0 -->|独立英文前缀 / 1-Edit 纠错| ENP["L0_EN_PREFIX & TYPO (<0.5ms)<br/>pyth→Python / recive→receive"]
+    L0 -->|4-7字成语/古诗简拼| JP["SQLite 简拼索引 (<0.05ms)"]
+    L0 -->|含代码/注释外壳| SS["SpanShield 外壳剥离<br/>保留 // TODO: / Markdown"]
+    SS --> SB["UER-102M-Bi 统一单脑 (108.1MB Q8_0 GGUF)<br/>原生 C++ llama.cpp AVX2 + 增量按键持久 KV 缓存<br/>25,216 词表 (单字汉字 + 4,088 大小写英文/品牌/A-Z)<br/>统一 6 标量 WFST 词图 + Guaranteed Bilingual Slot #2"]
+    SB --> WF["2-4字高频词频层 + 1-Shot 片段自学习 + 逐窗口 24 字上下文"]
 ```
 
-- **默认自带经典谷歌拼音纯白极简桌面前端**（`infer/tray_converter_v6.py`）：Win32 原生 `SendInput(KEYEVENTF_UNICODE)` 上屏（**绝不破坏剪贴板**）、零抢焦点（`WS_EX_NOACTIVATE`）、单行 5 候选、智能中文标点、`Enter` 原样英文、`CapsLock` 直通、严格 `v` 模式（`v128*64`、`vrq`/`vsj`）。
-- **标准本地推理服务接口**（`infer/ime_bridge_server.py`）：同时提供 **Win32 Named Pipe（`\\.\pipe\noswitch_ai_ime`）** 与 **HTTP JSON API（`http://127.0.0.1:18765`）**，可直接对接任意 Rime / TSF / Fcitx5 / 自研前端。
+- **原生 Win32 绿色桌面前端**（`infer/tray_converter_v6.py`）：经典谷歌拼音纯白皮肤、`SendInput(KEYEVENTF_UNICODE)` 原子上屏（**绝不污染剪贴板**）、`WS_EX_NOACTIVATE` 零抢焦点、单行 5 候选、智能中文标点、`v` 模式计算/日期（`v128*64`、`vrq`、`vsj`）。
+- **本地跨语言推理服务**（`infer/ime_bridge_server.py`）：同时提供 **Win32 Named Pipe（`\\.\pipe\noswitch_ai_ime`）** 与 **HTTP JSON API（`http://127.0.0.1:18765`）**。
 
 ---
 
-## 实测参考指标（Windows Intel i5-12450H 纯 CPU · `0 MB` 显存）
+## 实测成绩（Windows Intel i5-12450H 纯 CPU · `0 MB` 显存）
 
-> 500 条分层多赛道盲测（167 纯中文长句 + 167 语境硬同音重排 + 116 综合纠错混输 + 50 混输/CLI/边界）：
+### 1. 分层 OmniBench-500 盲测（对比旧三引擎与 630M 大模型）
 
-| 模型配置（纯 CPU `0 MB` VRAM） | 常驻内存 | 实时逐键 P50 | 纯中文整句 (167) | 语境重排 (167) | 综合/纠错 (116) | **中英混输/CLI (50)** | **500 条综合** |
+| 架构方案（纯 CPU `0 MB` VRAM） | 模型体积 | 进程常驻内存 | Track A 纯中文 (167) | Track B 难句重排 (167) | Track C 综合 (116) | **Track D 混输/CLI (50)** | **500 条总分** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `Qwen2.5-0.5B Q4_K_M`（630M, `llama.cpp`） | `530–720 MB` | `~900 ms` *(整句)* | `74.85%` | `82.04%` | `50.86%` | `62.00%` | `70.40%` |
-| `FluxIME v12.1`（纯中文 `v11` + `UER-102M` + `v9`） | `495.6 MB` | `19.9 ms` | `74.25%` | `82.04%` | `54.31%` | `58.00%` | `70.60%` |
-| **`FluxIME v12.2`（双语 `v12.0` + `UER-102M` + `v9`）** | **`545.9 MB`** | **`44.1 ms`** | **`75.45%`** | **`83.23%`** | **`54.31%`** | **`68.00%`** | **`72.40%` (#1)** |
+| `Qwen2.5-0.5B Q4_K_M`（630M, `llama.cpp`） | `~400 MB` | `530–720 MB` | `74.85%` | `82.04%` | `50.86%` | `62.00%` | `70.40%` |
+| `FluxIME v12.3`（3-ONNX 三擎旧架构） | `334.5 MB` | `546 MB` | `74.25%` | `83.83%` | `55.17%` | `70.00%` | `72.60%` |
+| **`FluxIME v13.1`（单脑 `UER-102M-Bi Q8_0`）** | **`108.1 MB`** | **`287–331 MB`** | **`79.04%`** | **`82.04%`** | **`55.17%`** | **`76.00%`** | **`74.20%` (#1)** |
+
+### 2. 大规模盲测与真实打字压力审计（累计 2,000+ 例）
+
+| 评测集 | 样本规模 | **v13.1 实测结果** | 说明 |
+| :--- | :---: | :---: | :--- |
+| 高频真打对抗集（首阶段直出） | `200` | **`98.5%` (`197/200`)** | 零二阶段跳变闪烁；3–4 字词/长句/预测/护栏全 `100%` |
+| 盲测第一批（未见日常词 + `Bench-500-v2`） | `1,135` | **`79.82%` (`906/1,135`)** | 较 v13.0 修补 4 类底层 Bug 后总分 `+2.90%`、`Bench-500-v2 +6.60%` |
+| 盲测第二批（完全独立换批未见集） | `900` | **`84.33%` (`759/900`)** | 300 例全新随机高频词 `100%`；100 例专项压力题 `91.0%` |
+| 专项防线（A–Z 地铁口 / 中文防误劫 / 英文拼错） | `238` | `25/26` (Top-2 `100%`) · `92/92` · `40/42` | 冻结 EXE `--self-test` 全过且 `onnxruntime_imported=false` |
 
 ---
 
-## 模型下载与快速运行（仅模型权重，无任何套壳安装器）
+## 下载与快速上手
 
-从 [**GitHub Releases (`v0.12.2`)**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) 按需下载干净模型包：
+前往 [**GitHub Releases (`v0.13.1`)**](https://github.com/hawx123123/no-switch-ai-ime/releases/latest) 按需下载：
 
-| Release 文件 | 大小 | 用途说明 |
+| Release 文件 | 大小 | 适用人群 |
 | :--- | :---: | :--- |
-| **`FluxIME_v0.12.2_Models_Bilingual_ONNX.zip`** | ~`170 MB` | **核心免切换混输模型（必选）**：含 `onnx_v12_unified/`（`87.2 MB` 双语统一底座）与 `onnx_v9_full_4L/`（`117.2 MB` 噪声/CLI 兜底） |
-| **`FluxIME_v0.12.2_Model_UER102M_PureZH_ONNX.zip`** | ~`100 MB` | **可选纯中文 Stage-2 重排模型**（Apache-2.0 `uer/gpt2-chinese-cluecorpussmall` INT8）；如你打算接入其他更强的开源纯中文模型，可不下载 |
-| **`FluxIME_v12_Unified_Q8_0.gguf`** | `62.06 MB` | **通用 `llama.cpp` GGUF 权重**（`Unigram` 分词 + 标准 Llama RoPE 布局），供 C++ / 其他开源输入法生态直接加载 |
+| **`FluxIME_v0.13.1_Windows_SingleBrain_Portable.zip`** | **`229.73 MB`** | **Windows 绿色免安装体验版（推荐先试）**：解压双击 `FluxIME_绿色体验版.exe` 即用（挂在系统 ENG 英文输入法上），零注册表、退出即无痕 |
+| **`FluxIME_v0.13.1_Model_UER102M_Bi_Q8_0_GGUF.zip`** | **`104.02 MB`** | **纯模型权重包**：含 `uer102m_bi_q8_0.gguf`（`108.1 MB`）、`vocab.txt`、`py_table.json`、`config.json`，供源码运行或 C++/`llama.cpp` 生态直接集成 |
 
-### 从源码直接启动（Python 3.10+）
+### 从源码运行（Python 3.10+，无需安装 ONNX Runtime）
 
 ```bash
 git clone https://github.com/hawx123123/no-switch-ai-ime.git
 cd no-switch-ai-ime
 pip install -r requirements.txt
 
-# 1. 解压模型包到仓库根目录（形成 ./onnx_v12_unified/、./onnx_v9_full_4L/，可选 ./onnx_uer_gpt2/）
-# 2. 启动经典纯白悬浮体验前端（挂在 Windows ENG 英文布局上，零侵入、退出即无痕）：
+# 1. 解压 FluxIME_v0.13.1_Model_UER102M_Bi_Q8_0_GGUF.zip 到仓库根目录（生成 ./gguf_v13_single_brain/）
+# 2. 将 Windows x64 llama.cpp DLL（llama.dll / ggml.dll / ggml-base.dll / ggml-cpu-*.dll / libomp.dll）放入 ./gguf_v13_single_brain/llama_bin/
+# 3. 启动纯白极简桌面前端：
 python -m infer.tray_converter_v6
 
-# 3. 或仅启动本地无界面推理服务（Named Pipe + HTTP 127.0.0.1:18765，供你自己的输入法前端调用）：
+# 或仅启动本地无界面推理服务（Named Pipe + HTTP 127.0.0.1:18765）：
 python -m infer.tray_converter_v6 --bridge-only
 ```
 
 ---
 
-## 进阶文档：融合其他纯中文模型 & 自研混输输入法避坑指南
+## 必读文档：我们踩过的所有坑 & 后续路线图
 
-如果你计划 **把更强的开源纯中文模型融合进本引擎**，或者 **参考本仓库自己从头做一个免切换中英混输输入法**，请直接阅读：
+如果你想借鉴本项目自研 AI 输入法，或想知道为什么我们放弃了 Seq2Seq / 0.5B 大模型 / 3-ONNX 三擎拼接 / Nova 插件路线，请直接读这两篇文档（全部基于真实烧卡与 2,000+ 例盲测记录）：
 
-- 📖 [**《架构融合与自研免切换混输输入法实战指南》 (`docs/ARCHITECTURE_AND_FUSION_GUIDE.md`)**](./docs/ARCHITECTURE_AND_FUSION_GUIDE.md)
-  - 如何把任意开源纯中文模型（`llama.cpp` / ONNX / GPT-2 / Qwen）无缝接入 Stage-2 重排槽位，且绝不破坏中英混输；
-  - 如何通过 Named Pipe / HTTP / Python API / `GGUF Q8_0` 将 FluxIME 双语能力集成到 Rime、TSF、Fcitx5 或自研壳；
-  - 我们踩过的 6 个真实大坑与避坑建议（词表设计、预算分配、单字母边界、词频层、剪贴板/焦点工程坑）。
-- 📄 [**Model Card (`MODEL_CARD.md`)**](./MODEL_CARD.md)：模型结构、词表规格、量化精度与无泄漏训练协议。
+- 🔥 [**《实战踩坑总复盘与未来技术路线图（v1 → v13.1）》 (`docs/LESSONS_LEARNED_AND_ROADMAP.md`)**](./docs/LESSONS_LEARNED_AND_ROADMAP.md)
+- 🔌 [**《二次开发与本地 IPC / `llama.cpp` 集成指南》 (`docs/INTEGRATION_GUIDE.md`)**](./docs/INTEGRATION_GUIDE.md)
+- 📄 [**《Model Card：UER-102M-Bi》 (`MODEL_CARD.md`)**](./MODEL_CARD.md)
 
 ---
 
-## 仓库目录结构（精简版）
+## 仓库目录结构
 
 ```text
 .
-├── common/                     # 核心组件：L0护栏、SpanShield、英文前缀补全、2-4字高频词排序、个人词库、托盘
-├── infer/                      # 推理引擎：v12双通道DAG解码器、EngineV3路由、可插拔Stage-2重排、本地IPC桥、桌面前端
-├── train/                      # 核心模型定义、训练与 ONNX 导出脚本（v12统一双语 & v9非对称Seq2Seq）
-├── data_factory/               # 中英混输合成与语料构建核心模块
-├── scripts/                    # 开源词频 SQLite 索引构建脚本（万象 CC-BY-4.0 + THUOCL）
-├── benchmarks/                 # 开源中英混输/边界/代码防误转评测集
-├── docs/                       # 架构融合说明与自研避坑实战指南
-├── MODEL_CARD.md               # 模型卡
+├── common/                     # 核心护栏与词表：L0护栏、SpanShield、英文前缀/1-edit纠错、2-4字高频词频、1-Shot自学习、托盘
+├── infer/                      # 统一单脑引擎：uer_bi_gguf_decoder (llama.cpp WFST+增量KV)、EngineV3、IPC桥、绿色桌面端
+├── train/                      # UER-102M-Bi 双阶段续训脚本与 GGUF (F16→Q8_0/Q5_K_M) 导出脚本
+├── scripts/                    # 开源词频 SQLite 构建脚本 & PyInstaller 零-ONNX 打包脚本
+├── benchmarks/                 # 开源中英混输/零切换/代码防误转评测集 (150 + 500 v2)
+├── docs/                       # 踩坑总复盘、未来路线图与集成指南
+├── MODEL_CARD.md               # v0.13.1 单脑模型卡
 └── LICENSE                     # Apache License 2.0
 ```
 
 ---
 
 ## License & Third-Party Attributions
-- **FluxIME Code, Bilingual Models (`v12.0` / `v9.0`) & Training Pipeline**: **Apache License 2.0** ([`LICENSE`](./LICENSE)).
-- **Optional Stage-2 Pure-Chinese Reranker Base**: `uer/gpt2-chinese-cluecorpussmall` — **Apache License 2.0** ([UER-py](https://github.com/dbiir/UER-py)).
-- **Optional Dictionary Integration Scripts** (dictionary binaries not stored in Git history):
-  - `rime-wanxiang` base dictionary — **CC-BY-4.0** ([amzxyz/RIME-LMDG](https://github.com/amzxyz/RIME-LMDG))
-  - `THUOCL` domain lexicon — Tsinghua Open Chinese Lexicon
+- **FluxIME Code, `UER-102M-Bi` Weights & Training Pipeline**: **Apache License 2.0** ([`LICENSE`](./LICENSE)).
+- **Base Pretrained Checkpoint**: `uer/gpt2-chinese-cluecorpussmall` — **Apache License 2.0** ([UER-py](https://github.com/dbiir/UER-py)).
+- **Runtime Inference Backend (in Portable binary)**: `llama.cpp` — **MIT License** ([ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)).
+- **Optional Open Dictionary Scripts**: `rime-wanxiang` (**CC-BY-4.0**) & `THUOCL`.
