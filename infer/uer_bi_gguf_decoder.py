@@ -53,15 +53,15 @@ _BRAND_DISPLAY: Dict[str, str] = {
     "bug": "bug", "bugs": "bugs", "app": "App", "api": "API", "sdk": "SDK", "sql": "SQL",
     "pdf": "PDF", "ppt": "PPT", "word": "Word", "excel": "Excel", "csv": "CSV", "json": "JSON",
     "yaml": "YAML", "xml": "XML", "html": "HTML", "css": "CSS", "http": "HTTP", "https": "HTTPS",
-    "cpu": "CPU", "gpu": "GPU", "ram": "RAM", "vram": "VRAM", "ssd": "SSD", "usb": "USB",
-    "vpn": "VPN", "dns": "DNS", "ssh": "SSH", "git": "git", "github": "GitHub", "docker": "Docker",
+    "cpu": "CPU", "gpu": "GPU", "ram": "RAM", "vram": "VRAM", "ssd": "SSD", "hdd": "HDD", "usb": "USB",
+    "vpn": "VPN", "dns": "DNS", "cdn": "CDN", "ssh": "SSH", "git": "git", "github": "GitHub", "docker": "Docker",
     "linux": "Linux", "windows": "Windows", "macos": "macOS", "ios": "iOS", "android": "Android",
     "python": "Python", "pytorch": "PyTorch", "onnx": "ONNX", "cuda": "CUDA", "rust": "Rust",
     "java": "Java", "node": "Node", "react": "React", "vue": "Vue", "vscode": "VSCode",
     "cursor": "Cursor", "figma": "Figma", "notion": "Notion", "slack": "Slack", "discord": "Discord",
     "chrome": "Chrome", "edge": "Edge", "steam": "Steam", "wechat": "WeChat", "youtube": "YouTube",
     "netflix": "Netflix", "starbucks": "Starbucks", "iphone": "iPhone", "ipad": "iPad",
-    "macbook": "MacBook", "chatgpt": "ChatGPT", "openai": "OpenAI", "claude": "Claude",
+    "macbook": "MacBook", "airpods": "AirPods", "chatgpt": "ChatGPT", "openai": "OpenAI", "claude": "Claude",
     "gemini": "Gemini", "deepseek": "DeepSeek", "copilot": "Copilot", "ollama": "Ollama",
     "blender": "Blender", "autocad": "AutoCAD", "cad": "CAD", "photoshop": "Photoshop",
     "exe": "EXE", "zip": "ZIP", "png": "PNG", "jpg": "JPG", "mp4": "MP4", "vip": "VIP",
@@ -73,6 +73,15 @@ _BRAND_DISPLAY: Dict[str, str] = {
     "bi": "BI", "go": "Go", "run": "run", "pin": "pin", "ban": "ban", "die": "die", "fan": "fan",
     "rebase": "rebase", "fetch": "fetch", "push": "push", "merge": "merge", "commit": "commit",
     "kubectl": "kubectl", "nginx": "Nginx", "redis": "Redis", "mysql": "MySQL", "sqlite": "SQLite",
+    "aws": "AWS", "gcp": "GCP", "azure": "Azure", "postgresql": "PostgreSQL", "mongodb": "MongoDB",
+    "typescript": "TypeScript", "javascript": "JavaScript", "graphql": "GraphQL", "grpc": "gRPC",
+    "ddl": "DDL", "wfh": "WFH", "fyi": "FYI", "tbd": "TBD", "yyds": "YYDS", "lgtm": "LGTM",
+    "imo": "IMO", "eta": "ETA", "kpi": "KPI", "okr": "OKR", "roi": "ROI", "poc": "POC", "mvp": "MVP",
+    "jwt": "JWT", "orm": "ORM", "wal": "WAL", "ota": "OTA", "doi": "DOI", "etf": "ETF", "esg": "ESG",
+    "saas": "SaaS", "paas": "PaaS", "b2b": "B2B", "k8s": "K8s", "wasm": "WASM", "avx2": "AVX2",
+    "int8": "INT8", "fp16": "FP16", "bf16": "BF16", "gguf": "GGUF", "lora": "LoRA", "vllm": "vLLM",
+    "vlog": "Vlog", "teams": "Teams", "timeout": "timeout", "b-roll": "B-roll", "ci/cd": "CI/CD",
+    "genshin": "Genshin", "apple": "Apple", "pro": "Pro", "max": "Max", "ultra": "Ultra",
 }
 
 _DUAL_EN_PY_COLLIDE: Set[str] = {
@@ -83,8 +92,8 @@ _DUAL_EN_PY_COLLIDE: Set[str] = {
 
 _RE_GLUED_MIXED_SPLIT = re.compile(
     r"(macOS|iPhone|iPad|iOS|MacBook|AirPods|WeChat|YouTube|GitHub|VSCode|ChatGPT|OpenAI|PyTorch|AutoCAD|FastAPI|DeepSeek|TypeC|PostgreSQL|JavaScript|TypeScript|MySQL|SQLite|PowerPoint|OneNote|LinkedIn|PlayStation|CrashLoopBackOff|useEffect"
-    r"|[A-Z]{2,}[0-9]+[a-zA-Z]?"
-    r"|[0-9]+(?:am|pm|AM|PM|MB|GB|TB|KB|ms|Hz|GHz|[pPkK](?![a-z]))?"
+    r"|[A-Z]{1,3}[0-9]+[A-Z]?"
+    r"|[0-9]+(?:\.[0-9]+)?(?:am|pm|AM|PM|MB|GB|TB|KB|Mbps|Gbps|mAh|fps|min|sec|ms|km|kg|mg|ml|cm|mm|Hz|GHz|[sSpPkKBwW](?![a-z]))?"
     r"|[A-Z]{2,}(?=[A-Z][a-z]|[a-z0-9]|$)"
     r"|[A-Z][a-z]+)"
 )
@@ -378,13 +387,15 @@ class UERBiGGUFDecoder:
 
     _NUM_UNITS: Set[str] = {
         "am", "pm", "gb", "mb", "tb", "kb", "ms", "hz", "ghz", "mhz", "khz",
-        "px", "fps", "dpi", "k", "p", "w", "v", "a", "g", "kg", "cm", "mm", "m",
-        "d", "h", "s", "st", "nd", "rd", "th", "x",
+        "px", "fps", "dpi", "k", "p", "w", "v", "a", "b", "t", "g", "kg", "mg",
+        "km", "cm", "mm", "m", "ml", "l", "d", "h", "s", "min", "sec",
+        "kw", "mah", "wh", "st", "nd", "rd", "th", "x",
     }
 
     def decode_ids(self, seq: Tuple[int, ...] | List[int]) -> str:
         """Detokenize token IDs cleanly: insert space between consecutive ASCII word tokens,
-        NEVER between consecutive digits (`4090`, `5432`) or digit+unit (`9pm`, `3pm`, `16GB`)!"""
+        NEVER between consecutive digits (`4090`, `5432`) or digit+unit (`9pm`, `20km`, `7B`, `16GB`),
+        and keep space after `:` before English words (`Error: ECONNREFUSED`)!"""
         out: List[str] = []
         prev_tok = ""
         prev_ascii_word = False
@@ -402,6 +413,8 @@ class UERBiGGUFDecoder:
                 glue_num = prev_tok.isdigit() and (tok.isdigit() or tok.lower() in self._NUM_UNITS)
                 if not glue_num:
                     out.append(" ")
+            elif prev_tok == ":" and tok.isascii() and tok[0].isalpha():
+                out.append(" ")
             out.append(tok)
             prev_tok = tok
             prev_ascii_word = is_aw
@@ -567,26 +580,72 @@ class UERBiGGUFDecoder:
 
     def _split_glued_mixed_token(self, wp: str) -> List[str]:
         raw_pieces = [x for x in _RE_GLUED_MIXED_SPLIT.split(wp) if x]
-        if len(raw_pieces) < 2:
+        if not raw_pieces:
             return [wp]
         refined: List[str] = []
         for pc in raw_pieces:
-            if len(pc) >= 5 and pc[0].isupper() and pc[1:].islower() and pc.lower() not in self.en_lex:
-                split_done = False
+            pc_low = pc.lower()
+            if (
+                len(pc) >= 5
+                and pc[0].isupper()
+                and pc[1:].islower()
+                and pc_low not in self.en_lex
+                and pc_low not in _BRAND_DISPLAY
+                and zipf_frequency(pc_low, "en", wordlist="best") < 2.2
+            ):
+                best_k = None
+                best_sc = -1e9
                 for k in range(min(len(pc) - 2, 14), 1, -1):
                     hl = pc[:k].lower()
                     tl = pc[k:]
                     if (hl in self.en_lex or hl in _BRAND_DISPLAY) and self._can_segment_full_pinyin(tl):
-                        refined.append(pc[:k])
-                        refined.append(tl)
-                        split_done = True
-                        break
-                if not split_done:
+                        sc = zipf_frequency(hl, "en", wordlist="best") + (3.2 if hl in _BRAND_DISPLAY else 0.0)
+                        if pc[k - 1 : k + 1].lower() in ("sh", "ch", "zh"):
+                            sc -= 1.8  # avoid stealing 's' from `shaobing` (`Whites|haobing` -> `White|shaobing`)!
+                        if sc > best_sc:
+                            best_sc = sc
+                            best_k = k
+                if best_k is not None:
+                    refined.append(pc[:best_k])
+                    refined.append(pc[best_k:])
+                else:
                     refined.append(pc)
             else:
                 refined.append(pc)
-        has_py = any(x.islower() and x.isalpha() and len(x) >= 3 and self._can_segment_full_pinyin(x) for x in refined)
+        has_py = any(
+            x.islower() and x.isalpha() and len(x) >= 2 and (
+                self._can_segment_full_pinyin(x)
+                or (len(x) >= 7 and any(self._can_segment_full_pinyin(x[i:]) for i in range(4, len(x) - 2)))
+            )
+            for x in refined
+        )
         return refined if (len(refined) >= 2 and has_py) else [wp]
+
+    _LEAD_WRAP = "\"'([{（【“"
+    _TRAIL_WRAP = "\"')]}）】”:"
+
+    def _peel_wrapper_punct(self, wp: str) -> List[str]:
+        """Peel outer wrapper punctuation (`"ming`, `jian"`, `(yi`, `fu)`, `fu:`, `[ku`, `xiao]`) into separate tokens
+        while keeping URLs, paths, emails, times (`7:30am`, `22:45`), IPs (`127.0.0.1:5432`), and `.env` untouched!"""
+        if len(wp) <= 1 or any(m in wp for m in ("://", "@", "\\", "--")):
+            return [wp]
+        # Keep `Error:` / `TypeError:` intact if capitalized English before colon? No, peeling `:` works cleanly with `decode_ids`!
+        lead: List[str] = []
+        trail: List[str] = []
+        core = wp
+        while len(core) > 1 and core[0] in self._LEAD_WRAP:
+            lead.append(core[0])
+            core = core[1:]
+        while len(core) > 1 and core[-1] in self._TRAIL_WRAP:
+            # Never split a trailing colon off a pure-digit time or IP (rare at end, guarded anyway)
+            if core[-1] == ":" and core[:-1].isdigit():
+                break
+            trail.append(core[-1])
+            core = core[:-1]
+        if not lead and not trail:
+            return [wp]
+        trail.reverse()
+        return lead + ([core] if core else []) + trail
 
     def _parse_input_parts(self, s_raw: str, allow_en_lane: bool) -> List[Tuple[str, bool, bool]]:
         segments: List[Tuple[str, bool]] = []
@@ -607,25 +666,34 @@ class UERBiGGUFDecoder:
             ts = re.split(r"(\s+)", seg_txt.strip())
             n_ts = len(ts)
             for ti in range(0, n_ts, 2):
-                wp = ts[ti]
-                if not wp:
+                wp_orig = ts[ti]
+                if not wp_orig:
                     continue
                 left_d = (ti >= 2 and len(ts[ti - 1]) >= 2)
                 right_d = (ti + 1 < n_ts and len(ts[ti + 1]) >= 2)
-                dbl_iso = (left_d or right_d) and (len(wp) <= 12)
-                if "'" in wp and wp.replace("'", "").islower() and wp.replace("'", "").isalpha():
-                    for q in wp.split("'"):
-                        if q:
-                            out.append((q, False, False))
-                elif (
-                    allow_en_lane and len(wp) >= 8 and wp.isalnum()
-                    and any("a" <= c <= "z" for c in wp)
-                    and (any("A" <= c <= "Z" for c in wp) or any("0" <= c <= "9" for c in wp))
-                ):
-                    for pc in self._split_glued_mixed_token(wp):
-                        out.append((pc, False, False))
-                else:
-                    out.append((wp, False, dbl_iso))
+                dbl_iso = (left_d or right_d) and (len(wp_orig) <= 12)
+                peeled = self._peel_wrapper_punct(wp_orig)
+                for wp in peeled:
+                    is_dbl_p = dbl_iso and (len(peeled) == 1)
+                    if "'" in wp and wp.replace("'", "").islower() and wp.replace("'", "").isalpha() and wp.lower() not in STRONG_EN_WORDS:
+                        # Only split Chinese apostrophe pinyin (`xi'an`, `fang'an`), NOT English contractions (`let's`, `don't`)!
+                        ap_pts = [q for q in wp.split("'") if q]
+                        if ap_pts and all(self._can_segment_full_pinyin(q) for q in ap_pts):
+                            for q in ap_pts:
+                                out.append((q, False, False))
+                        else:
+                            out.append((wp, False, is_dbl_p))
+                    elif (
+                        allow_en_lane
+                        and (len(wp) >= 6 or (len(wp) >= 4 and wp[0].isdigit()))
+                        and bool(re.fullmatch(r"[A-Za-z0-9]+(?:\.[0-9]+[A-Za-z]*)?", wp))
+                        and any("a" <= c <= "z" for c in wp)
+                        and (any("A" <= c <= "Z" for c in wp) or any("0" <= c <= "9" for c in wp))
+                    ):
+                        for pc in self._split_glued_mixed_token(wp):
+                            out.append((pc, False, False))
+                    else:
+                        out.append((wp, False, is_dbl_p))
         return out
 
     def _build_dual_lane_edges(
@@ -755,6 +823,7 @@ class UERBiGGUFDecoder:
                             part in CODE_KEYWORDS
                             or (en_pred is not None and part in en_pred._vocab)
                             or (len(part) >= 4 and zipf_frequency(part, "en", wordlist="small") >= 2.5)
+                            or (len(part) >= 5 and zipf_frequency(part, "en", wordlist="best") >= 2.0)
                         )
                     )
                     if is_wide_en:
@@ -794,6 +863,13 @@ class UERBiGGUFDecoder:
                             if sub in _BRAND_DISPLAY or (len(sub) >= 5 and sub in self.en_lex):
                                 for _, fids in self.en_lex.get(sub, [])[:1]:
                                     cand_e[i].append((j, None, True, 0.0, fids))
+                            elif len(sub) >= 5 and (
+                                (en_pred is not None and sub in en_pred._vocab)
+                                or zipf_frequency(sub, "en", wordlist="best") >= 3.0
+                            ):
+                                sids = tuple(self.encode_text(sub))
+                                if sids and self.unk_id not in sids:
+                                    cand_e[i].append((j, None, True, 0.0, sids))
                 elif (not has_upper) and (not non_alpha) and n >= 6 and can_zh:
                     for i in range(n):
                         for j in range(min(n, i + 10), i + 1, -1):
@@ -905,10 +981,35 @@ class UERBiGGUFDecoder:
                     segs = segment_pinyin_flexible(part, valid_pinyin=vp)
                     if not segs:
                         return 0, []
-                    cur = 0
-                    for tok_s, isf in segs:
-                        edges[offset + cur].append((offset + cur + len(tok_s), tok_s, isf, 0.0 if isf else -0.5, None))
-                        cur += len(tok_s)
+                    full_chars = sum(len(t) for t, isf in segs if isf and len(t) >= 2)
+                    # Structural anti-hallucination guard: do NOT chop unsegmentable keyboard mash / Latin /
+                    # long-tail EN (`asdfghjkl`, `ibuprofen`, `lorem`) or multi-word all-consonant acronyms
+                    # (`ddl`, `hdd`, `wfh`, `lgtm`) into single-letter Chinese initials!
+                    is_non_zh_mash = (n >= 6 and (full_chars / n) < 0.55)
+                    is_inline_acronym = (
+                        allow_en_lane
+                        and num_parts >= 2
+                        and 2 <= n <= 5
+                        and part.isalpha()
+                        and not any(v in part for v in "aeiou")
+                    )
+                    if allow_en_lane and (is_non_zh_mash or is_inline_acronym):
+                        disp_tok = orig_p.upper() if is_inline_acronym else orig_p
+                        oids = tuple(self.encode_text(disp_tok))
+                        if oids and self.unk_id not in oids:
+                            edges[offset].append((offset + n, None, True, 0.0, oids))
+                        else:
+                            # Subword-fallback character-by-character verbatim ASCII (zero Chinese hallucination!)
+                            cids = tuple(self.c2i.get(ch, self.unk_id) for ch in disp_tok)
+                            if self.unk_id not in cids:
+                                edges[offset].append((offset + n, None, True, 0.0, cids))
+                            else:
+                                return 0, []
+                    else:
+                        cur = 0
+                        for tok_s, isf in segs:
+                            edges[offset + cur].append((offset + cur + len(tok_s), tok_s, isf, 0.0 if isf else -0.5, None))
+                            cur += len(tok_s)
             offset += n
 
         return total_len, edges
@@ -1217,22 +1318,45 @@ class UERBiGGUFDecoder:
                 return ([], (time.perf_counter() - t0) * 1000.0)
             final_bkt.sort(key=lambda x: x[0], reverse=True)
 
-            # Preserve exact user-typed casing for explicit uppercase/mixed-case ASCII tokens (`Airbnb`, `OLED`, `PSD`, `CI`, `Host`)
+            # Preserve exact user-typed casing & glued alphanumeric spacing (`Airbnb`, `P95`, `F1`, `7B`, `int8`, `v2.3.1`, `20km`, `MP4`)
             case_hints: Dict[str, str] = {}
-            if allow_en_lane and any("A" <= ch <= "Z" for ch in raw_input):
-                for orig_tok, _, _ in self._parse_input_parts(raw_input.strip(), allow_en_lane=True):
-                    for sub_w in re.findall(r"[A-Za-z][A-Za-z0-9]*", orig_tok):
-                        if any("A" <= c <= "Z" for c in sub_w) and len(sub_w) >= 2:
-                            case_hints.setdefault(sub_w.lower(), sub_w)
+            glued_alnum_pats: List[Tuple[re.Pattern, str]] = []
+            if allow_en_lane:
+                parsed_hints = self._parse_input_parts(raw_input.strip(), allow_en_lane=True)
+                seen_ga: Set[str] = set()
+                for orig_tok, _, _ in parsed_hints:
+                    low_t = orig_tok.lower()
+                    if low_t in _BRAND_DISPLAY and orig_tok.islower() and _BRAND_DISPLAY[low_t] != low_t:
+                        case_hints.setdefault(low_t, _BRAND_DISPLAY[low_t])
+                    if any("A" <= ch <= "Z" for ch in orig_tok):
+                        for sub_w in re.findall(r"[A-Za-z][A-Za-z0-9]*", orig_tok):
+                            if any("A" <= c <= "Z" for c in sub_w) and len(sub_w) >= 2:
+                                case_hints.setdefault(sub_w.lower(), sub_w)
+                    for m_ga in re.finditer(r"(?<![A-Za-z0-9])([A-Za-z]+\d+[A-Za-z0-9.]*|\d+(?:\.\d+)?[A-Za-z]+)(?![A-Za-z0-9])", orig_tok):
+                        tok_ga = m_ga.group(1)
+                        if tok_ga in seen_ga or len(tok_ga) > 16:
+                            continue
+                        seen_ga.add(tok_ga)
+                        parts_ga = re.findall(r"[A-Za-z]+|\d+|\.", tok_ga)
+                        if len(parts_ga) >= 2:
+                            pat_s = r"(?<![A-Za-z0-9])" + r"\s*".join(re.escape(p) for p in parts_ga) + r"(?![A-Za-z0-9])"
+                            disp_ga = _BRAND_DISPLAY.get(tok_ga.lower(), tok_ga)
+                            glued_alnum_pats.append((re.compile(pat_s, re.I), disp_ga))
 
             def _restore_case(s_txt: str) -> str:
-                if not case_hints:
-                    return s_txt
-                return re.sub(
-                    r"(?<![A-Za-z$])[A-Za-z][A-Za-z0-9]*(?![A-Za-z])",
-                    lambda m: case_hints.get(m.group(0).lower(), m.group(0)),
-                    s_txt,
-                )
+                res_s = s_txt
+                for pat_g, rep_g in glued_alnum_pats:
+                    res_s = pat_g.sub(rep_g, res_s)
+                if case_hints:
+                    res_s = re.sub(
+                        r"(?<![A-Za-z$])[A-Za-z][A-Za-z0-9]*(?![A-Za-z])",
+                        lambda m: case_hints.get(m.group(0).lower(), m.group(0)),
+                        res_s,
+                    )
+                # Smart Chinese punctuation inside single-clause output (e.g. `请回复:收到` -> `请回复：收到`, `bug(已经修复)` -> `bug（已经修复）`)
+                res_s = re.sub(r"([\u4e00-\u9fff]):(?=[\u4e00-\u9fff])", r"\1：", res_s)
+                res_s = re.sub(r"\(([\u4e00-\u9fff][^()]*)\)", r"（\1）", res_s)
+                return res_s
 
             out: List[Tuple[str, float]] = []
             seen_t = set()

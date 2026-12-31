@@ -181,15 +181,27 @@ def check_l0_passthrough(raw_input: str, context: str = "") -> Tuple[bool, str]:
         if _RE_CONST_IDENT.match(s):
             return (True, "const_ident")
         if _RE_CAMEL_IDENT.match(s):
-            # Do not lock glued Chinese pinyin + Brand strings like `huilaizaiWeChatshanglianxini` or `xianqumaibeiFlatWhiteshaobing`
+            # Do not lock glued Chinese pinyin + Brand strings like `huilaizaiWeChatshanglianxini`,
+            # `wozaiYouTubeshangkanjiaocheng`, or `iPhone16Prohaoyongma`!
             m_lead = re.match(r"^([a-z]+)[A-Z]", s)
-            if not (
-                len(s) >= 14
+            lead_is_py = bool(
+                len(s) >= 12
                 and m_lead
-                and len(m_lead.group(1)) >= 6
+                and len(m_lead.group(1)) >= 4
                 and can_segment_pinyin(m_lead.group(1))
                 and zipf_frequency(m_lead.group(1), "en", wordlist="small") < 2.0
-            ):
+            )
+            m_last = re.search(r"([A-Z][a-z]+)$", s)
+            tail_is_py = False
+            if len(s) >= 14 and m_last:
+                lw = m_last.group(1)
+                if len(lw) >= 9 and zipf_frequency(lw.lower(), "en", wordlist="best") < 2.0:
+                    # Check if removing a short English prefix (2..6 chars, e.g. `Pro`, `Tube`, `Pad`) leaves >=6 chars of pure Mandarin pinyin!
+                    for k_sp in range(2, min(len(lw) - 5, 8)):
+                        if can_segment_pinyin(lw[k_sp:].lower()):
+                            tail_is_py = True
+                            break
+            if not (lead_is_py or tail_is_py):
                 return (True, "camel_ident")
         if _RE_SNAKE_IDENT.match(s):
             return (True, "snake_ident")

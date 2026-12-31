@@ -227,7 +227,7 @@ class ImeBridgeServer:
         self._pipe_sa_dacl, self._pipe_sd_dacl = _build_open_pipe_sa(include_sacl=False)
         enc_l = int(getattr(engine, "cfg", {}).get("enc_layers", 4)) if getattr(engine, "is_v9", False) else 0
         if getattr(engine, "is_v13_gguf", False):
-            self.model_tag = "v13.0-SingleBrain-UER102M-Bi"
+            self.model_tag = "v13.1-SingleBrain-UER102M-Bi"
         elif getattr(engine, "is_v12", False):
             self.model_tag = "v12.0-SingleBrain"
         elif getattr(engine, "v12_decoder", None) is not None and getattr(engine, "uer_reranker", None) is not None:

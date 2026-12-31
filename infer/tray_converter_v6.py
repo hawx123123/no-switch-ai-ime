@@ -1173,7 +1173,7 @@ class LiveOverlayIME:
         is_v12_dir = (self.onnx_dir / "v12_unified_config.json").exists()
         is_v9_dir = (self.onnx_dir / "v9_model_config.json").exists()
         if is_v13_dir:
-            self._ver_tag = "v13.0-统一单脑"
+            self._ver_tag = "v13.1-统一单脑"
         elif is_v9_dir and has_v12 and has_uer:
             self._ver_tag = "v12.3-中英三强融合"
         elif is_v9_dir and has_v11 and has_uer:

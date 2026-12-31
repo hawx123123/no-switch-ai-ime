@@ -95,7 +95,7 @@ def _log_softmax(x: np.ndarray) -> np.ndarray:
 
 _ZH_PUNCT_MAP = {",": "，", ".": "。", "?": "？", "!": "！", ";": "；", ":": "："}
 _RE_ZH_CLAUSE_SPLIT = re.compile(r"([,\.\?!;:])")
-_RE_V12_CLAUSE_SPLIT = re.compile(r"((?<!\d),(?!\d)|[;?!，；？！。]+|\.(?=\s|$))")
+_RE_V12_CLAUSE_SPLIT = re.compile(r"((?<!\d),(?!\d)|\.{3,}|[;?!，；？！。]+|\.(?=\s|$))")
 _RE_HAS_ASCII_ALNUM = re.compile(r"[A-Za-z0-9]")
 _RE_CLI_OR_CODE_SIG = re.compile(r"(--|[\\/\_\=\$\{\}\(\)\[\]\<\>\|\&\`\@\#\*\+\~\^])")
 
@@ -1849,7 +1849,15 @@ class EngineV3:
             if not tok:
                 continue
             if idx % 2 == 1:
-                p_out = _PUNC_ZH[tok] if (last_had_cjk and len(tok) == 1 and tok in _PUNC_ZH) else tok
+                if last_had_cjk:
+                    if len(tok) >= 3 and set(tok) == {"."}:
+                        p_out = "……"
+                    elif all(ch in _PUNC_ZH for ch in tok):
+                        p_out = "".join(_PUNC_ZH[ch] for ch in tok)
+                    else:
+                        p_out = tok
+                else:
+                    p_out = tok
                 out_parts.append(p_out)
                 cur_ctx = (cur_ctx + p_out)[-180:]
             else:
@@ -2072,7 +2080,15 @@ class EngineV3:
             if not tok:
                 continue
             if idx % 2 == 1:
-                p_out = _PUNC_ZH[tok] if (last_had_cjk and len(tok) == 1 and tok in _PUNC_ZH) else tok
+                if last_had_cjk:
+                    if len(tok) >= 3 and set(tok) == {"."}:
+                        p_out = "……"
+                    elif all(ch in _PUNC_ZH for ch in tok):
+                        p_out = "".join(_PUNC_ZH[ch] for ch in tok)
+                    else:
+                        p_out = tok
+                else:
+                    p_out = tok
                 out_parts.append(p_out)
                 cur_ctx = (cur_ctx + p_out)[-180:]
             else:
